@@ -24,6 +24,7 @@ import {
   computeSubtitleMetrics,
   wrapMyanmarSubtitleLinesShared,
 } from '../../shared/subtitleLayout';
+import {convertUnicodeToZawgyiSafe} from '../../shared/zawgyi';
 import type {
   NaraVoiceOption,
   RecapProject,
@@ -343,10 +344,12 @@ export function StudioPage({
   const sampleSubtitleRaw =
     activeProject?.segments?.[0]?.burmeseText?.trim() ||
     'မြန်မာစာတန်းထိုး နမူနာ ဖြစ်ပါတယ်။ ဗီဒီယိုဘောင်အတွင်း အတိအကျ ပြသပေးနေပါတယ်။';
-  const wrappedPreviewSubtitle = wrapMyanmarSubtitleLinesShared(
-    sampleSubtitleRaw,
-    subtitleMetrics.maxGraphemesPerLine,
-    4,
+  const wrappedPreviewSubtitle = convertUnicodeToZawgyiSafe(
+    wrapMyanmarSubtitleLinesShared(
+      sampleSubtitleRaw,
+      subtitleMetrics.maxGraphemesPerLine,
+      4,
+    ),
   );
 
   return (
@@ -467,7 +470,8 @@ export function StudioPage({
                         <span
                           style={{
                             color: settings.subtitleColor,
-                            fontFamily: "'Noto Sans Myanmar', sans-serif",
+                            fontFamily: "'Zawgyi-One', sans-serif",
+                            fontWeight: 400,
                             fontSize: `${subtitleMetrics.fontSizePx}px`,
                             lineHeight: subtitleMetrics.lineHeight,
                             backgroundColor: 'transparent',
@@ -475,7 +479,7 @@ export function StudioPage({
                             WebkitTextStroke: `${(subtitleMetrics.outlinePx * 1.9).toFixed(2)}px #000000`,
                             textShadow: `0 ${subtitleMetrics.shadowPx.toFixed(1)}px ${(subtitleMetrics.shadowPx * 2).toFixed(1)}px rgba(0, 0, 0, 0.75)`,
                           }}
-                          className="max-w-full font-semibold text-center whitespace-pre-line break-words select-none"
+                          className="max-w-full font-normal text-center whitespace-pre-line break-words select-none"
                         >
                           {wrappedPreviewSubtitle}
                         </span>

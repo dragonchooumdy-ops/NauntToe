@@ -4,11 +4,27 @@ import {
   computeSubtitleMetrics,
   wrapMyanmarSubtitleLinesShared,
 } from '../../shared/subtitleLayout.ts';
+import {convertUnicodeToZawgyiSafe} from '../../shared/zawgyi.ts';
 import type {
   RecapSegment,
   SubtitleColor,
   SubtitleFontSize,
 } from '../types.ts';
+
+export const ZAWGYI_FONT_NAME = 'Zawgyi-One';
+export const ZAWGYI_FONT_DIR = path.resolve(process.cwd(), 'public', 'fonts');
+export const ZAWGYI_FONT_PATH = path.join(ZAWGYI_FONT_DIR, 'Zawgyi-One.ttf');
+
+export function assertZawgyiFontAvailable(): string {
+  if (!fs.existsSync(ZAWGYI_FONT_PATH)) {
+    throw new Error(`Zawgyi-One subtitle font file is missing at ${ZAWGYI_FONT_PATH}.`);
+  }
+  const stat = fs.statSync(ZAWGYI_FONT_PATH);
+  if (stat.size < 10000) {
+    throw new Error('Zawgyi-One.ttf font file appears invalid or corrupted.');
+  }
+  return ZAWGYI_FONT_PATH;
+}
 
 export interface SubtitleCue {
   index: number;
@@ -114,9 +130,10 @@ export function writeSubtitlesSrtFile(
 }
 
 /**
- * Generates an ASS subtitle file using exact video dimensions (PlayResX x PlayResY),
+ * Generates an ASS subtitle file using Zawgyi-One, exact video dimensions (PlayResX x PlayResY),
  * normalized safe-area margins, video-relative font sizing, and BorderStyle=1
  * (clean black outline with transparent background — zero black rectangular box).
+ * Stored project segments remain in Myanmar Unicode; conversion is applied strictly here.
  */
 export function writeAssSubtitlesFile(params: {
   segments: RecapSegment[];
@@ -126,6 +143,8 @@ export function writeAssSubtitlesFile(params: {
   fontSize: SubtitleFontSize;
   color: SubtitleColor;
 }): {outputAssPath: string; cueCount: number} {
+  assertZawgyiFontAvailable();
+
   const metrics = computeSubtitleMetrics(
     params.videoWidth,
     params.videoHeight,
@@ -144,15 +163,17 @@ export function writeAssSubtitlesFile(params: {
   for (const seg of validSegments) {
     const start = Math.max(0, seg.timelineStartSeconds);
     const end = Math.max(start + 0.4, seg.timelineEndSeconds);
-    const wrapped = wrapMyanmarSubtitleLines(
+    // Wrap on Unicode grapheme clusters first, then convert to Zawgyi-One for rendering
+    const wrappedUnicode = wrapMyanmarSubtitleLines(
       seg.burmeseText,
       metrics.maxGraphemesPerLine,
       4,
     );
-    if (!wrapped) {
+    if (!wrappedUnicode) {
       continue;
     }
-    const assText = wrapped
+    const zawgyiWrapped = convertUnicodeToZawgyiSafe(wrappedUnicode);
+    const assText = zawgyiWrapped
       .replace(/\\/g, '\\\\')
       .replace(/\{/g, '(')
       .replace(/\}/g, ')')
@@ -176,7 +197,7 @@ export function writeAssSubtitlesFile(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: NTDefault,Noto Sans Myanmar,${metrics.fontSizePx.toFixed(2)},${primaryColour},${primaryColour},${outlineColour},${backColour},0,0,0,0,100,100,0,0,1,${metrics.outlinePx.toFixed(2)},${metrics.shadowPx.toFixed(2)},2,${metrics.marginXPx},${metrics.marginXPx},${metrics.marginBottomPx},1`,
+    `Style: NTDefault,${ZAWGYI_FONT_NAME},${metrics.fontSizePx.toFixed(2)},${primaryColour},${primaryColour},${outlineColour},${backColour},0,0,0,0,100,100,0,0,1,${metrics.outlinePx.toFixed(2)},${metrics.shadowPx.toFixed(2)},2,${metrics.marginXPx},${metrics.marginXPx},${metrics.marginBottomPx},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -204,6 +225,6 @@ export function getFfmpegSubtitleStyle(options: {
     options.fontSize,
   );
   const assColor = hexToAssColor(options.color, '00');
-  return `FontName=Noto Sans Myanmar,FontSize=${metrics.fontSizePx},PrimaryColour=${assColor},OutlineColour=&H00000000&,BackColour=&H99000000&,BorderStyle=1,Outline=${metrics.outlinePx},Shadow=${metrics.shadowPx},Alignment=2,MarginL=${metrics.marginXPx},MarginR=${metrics.marginXPx},MarginV=${metrics.marginBottomPx}`;
+  return `FontName=${ZAWGYI_FONT_NAME},FontSize=${metrics.fontSizePx},PrimaryColour=${assColor},OutlineColour=&H00000000&,BackColour=&H99000000&,BorderStyle=1,Outline=${metrics.outlinePx},Shadow=${metrics.shadowPx},Alignment=2,MarginL=${metrics.marginXPx},MarginR=${metrics.marginXPx},MarginV=${metrics.marginBottomPx}`;
 }
 

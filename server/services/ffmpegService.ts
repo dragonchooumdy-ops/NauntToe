@@ -7,7 +7,11 @@ import type {
   SubtitleColor,
   SubtitleFontSize,
 } from '../types.ts';
-import {writeAssSubtitlesFile} from './subtitleService.ts';
+import {
+  ZAWGYI_FONT_DIR,
+  assertZawgyiFontAvailable,
+  writeAssSubtitlesFile,
+} from './subtitleService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -495,6 +499,7 @@ export async function renderRecapVideo(params: {
 
   let assPath: string | null = null;
   if (willBurnSubtitles) {
+    assertZawgyiFontAvailable();
     assPath = path.join(path.dirname(params.outputPath), 'subtitles.ass');
     writeAssSubtitlesFile({
       segments: params.segments,
@@ -509,7 +514,7 @@ export async function renderRecapVideo(params: {
   params.onStageProgress?.(
     'render_subtitles',
     willBurnSubtitles
-      ? `Prepared Noto Sans Myanmar outline subtitles (${renderWidth}x${renderHeight} safe frame).`
+      ? `Prepared Zawgyi-One outline subtitles (${renderWidth}x${renderHeight} safe frame).`
       : 'Subtitles disabled in Studio settings; rendering clean video track.',
   );
 
@@ -520,8 +525,9 @@ export async function renderRecapVideo(params: {
   }
   if (willBurnSubtitles && assPath) {
     const escapedAssPath = escapeFfmpegFilterPath(assPath);
+    const escapedFontsDir = escapeFfmpegFilterPath(ZAWGYI_FONT_DIR);
     videoFilterSteps.push(
-      `ass=filename='${escapedAssPath}':shaping=complex:original_size=${renderWidth}x${renderHeight}`,
+      `ass=filename='${escapedAssPath}':fontsdir='${escapedFontsDir}':shaping=simple:original_size=${renderWidth}x${renderHeight}`,
     );
   }
   const videoChain = `[0:v]${videoFilterSteps.join(',')}[outv]`;
