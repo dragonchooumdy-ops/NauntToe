@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Get Source Code
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
       - name: Setup Node.js
@@ -31,26 +31,29 @@ jobs:
           java-version: '17'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
-      - name: Build NT Recap
+      - name: Verify Capacitor
+        run: npx cap --version
+
+      - name: Build Web Application
         run: npm run build
         env:
           VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
 
-      - name: Sync Android
+      - name: Sync Android Project
         run: npx cap sync android
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build APK
+      - name: Build Android APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Upload APK
+      - name: Upload NT Recap APK
         uses: actions/upload-artifact@v4
         with:
           name: NT-Recap-APK
