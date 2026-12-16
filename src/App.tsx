@@ -22,12 +22,11 @@ import type {
 
 const FALLBACK_VOICES: NaraVoiceOption[] = [
   {
-    id: 'nara-mm-su',
-    label: 'Su Myat (Female)',
+    id: 'shoon',
+    label: 'Shoon (Female)',
     language: 'Myanmar',
     gender: 'Female',
-    description: 'Clear narrative tone suited for dramatic and mystery recaps',
-    basePitchHz: 440,
+    description: 'Clear conversational female narrator from YeeNyunn/nara-mini-v1',
   },
 ];
 
@@ -43,7 +42,6 @@ export default function App() {
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(
     DEFAULT_STUDIO_SETTINGS,
   );
-  const [part1Notice, setPart1Notice] = useState<string | null>(null);
 
   const loadInitialData = useCallback(async () => {
     setProjectsLoading(true);
@@ -80,7 +78,6 @@ export default function App() {
 
   function handleNewRecap() {
     setActiveProjectId(null);
-    setPart1Notice(null);
     setStudioSettings({
       ...DEFAULT_STUDIO_SETTINGS,
       voiceId: settingsStatus?.defaultVoiceId ?? DEFAULT_STUDIO_SETTINGS.voiceId,
@@ -92,7 +89,6 @@ export default function App() {
   function handleOpenProjectInStudio(project: RecapProject) {
     setActiveProjectId(project.id);
     setStudioSettings(project.settings);
-    setPart1Notice(null);
     setActiveTab('studio');
     window.scrollTo({top: 0});
   }
@@ -100,12 +96,11 @@ export default function App() {
   function handleInspectProjectProcess(project: RecapProject) {
     setActiveProjectId(project.id);
     setStudioSettings(project.settings);
-    setPart1Notice(null);
     setActiveTab('process');
     window.scrollTo({top: 0});
   }
 
-  function handleProjectSaved(saved: RecapProject) {
+  const handleProjectSaved = useCallback((saved: RecapProject) => {
     setProjects((prev) => {
       const exists = prev.some((p) => p.id === saved.id);
       if (exists) {
@@ -114,7 +109,7 @@ export default function App() {
       return [saved, ...prev];
     });
     setActiveProjectId(saved.id);
-  }
+  }, []);
 
   async function handleProjectCleared() {
     if (activeProjectId) {
@@ -140,7 +135,6 @@ export default function App() {
   async function handleStartRecap(project: RecapProject) {
     const res = await startProjectRecapApi(project.id, studioSettings);
     handleProjectSaved(res.project);
-    setPart1Notice(res.part1Notice);
     setActiveTab('process');
     window.scrollTo({top: 0});
   }
@@ -182,8 +176,8 @@ export default function App() {
         <ProcessPage
           project={activeProject}
           voices={voices}
-          part1Notice={part1Notice}
           onNavigate={handleNavigate}
+          onProjectUpdated={handleProjectSaved}
         />
       )}
 

@@ -530,39 +530,19 @@ export function StudioPage({
               </p>
             </div>
 
-            {/* Speech Speed */}
-            <div className="space-y-2.5">
+            {/* Speech Speed (Nara Mini v1 uses model-controlled natural pacing) */}
+            <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label
-                  htmlFor="studio-speech-speed"
-                  className="text-xs font-medium text-slate-400"
-                >
+                <span className="text-xs font-medium text-slate-400">
                   Speech Speed
-                </label>
-                <span className="text-sm font-mono font-semibold text-cyan-300">
-                  {settings.speechSpeed.toFixed(2)}x
+                </span>
+                <span className="text-xs font-mono text-cyan-300">
+                  1.00x (Model-controlled)
                 </span>
               </div>
-              <input
-                id="studio-speech-speed"
-                type="range"
-                min={0.75}
-                max={1.5}
-                step={0.05}
-                value={settings.speechSpeed}
-                onChange={(e) =>
-                  handleSettingsUpdate({
-                    speechSpeed: Number.parseFloat(e.target.value),
-                  })
-                }
-                className="w-full nt-slider"
-              />
-              <div className="flex justify-between text-[11px] font-mono text-slate-500">
-                <span>0.75x</span>
-                <span>1.00x</span>
-                <span>1.25x</span>
-                <span>1.50x</span>
-              </div>
+              <p className="text-xs text-slate-400">
+                Nara Mini v1 uses natural model pacing without synthetic audio stretching.
+              </p>
             </div>
 
             <div className="h-px bg-slate-800/80" />
@@ -692,7 +672,7 @@ export function StudioPage({
 
             <p className="text-xs text-slate-400 leading-relaxed">
               {activeProject
-                ? 'Pressing Start Recap saves your settings and queues this project. Full automated transcription, Groq recap, Nara Mini v1 synthesis, and FFmpeg rendering connect in Part 2.'
+                ? 'Pressing Start Recap extracts audio, transcribes with AssemblyAI, generates a spoken Myanmar recap with Groq, synthesizes voiceover via Nara Mini v1, and creates timed SRT subtitles.'
                 : 'Select and upload an MP4 or MOV video first to enable Start Recap.'}
             </p>
           </div>

@@ -5,6 +5,10 @@ import express, {type NextFunction, type Request, type Response} from 'express';
 import multer from 'multer';
 import {getFfmpegStatus, probeVideoDuration} from '../services/ffmpegService.ts';
 import {getGroqServiceInfo, testGroqConnection} from '../services/groqRecapService.ts';
+import {
+  isProjectProcessing,
+  runRecapPipelinePart2,
+} from '../services/pipelineService.ts';
 import {ALLOWED_SUBTITLE_COLORS} from '../services/subtitleService.ts';
 import {
   getTranscriptionServiceInfo,
@@ -23,6 +27,7 @@ import {
   ensureStorageDirectories,
   getProjectById,
   listProjects,
+  resolveSafeProjectArtifactPath,
   resolveSafeUploadPath,
   updateProject,
 } from '../storage/projectStorage.ts';
@@ -332,6 +337,11 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    if (isProjectProcessing(id)) {
+      res.json({project: existing});
+      return;
+    }
+
     const body = (req.body ?? {}) as {settings?: Partial<StudioSettings>};
     const nextSettings = body.settings
       ? sanitizeSettings({...existing.settings, ...body.settings}, existing.settings.voiceId)
@@ -340,15 +350,74 @@ export function createApiRouter(): express.Router {
     const updated = updateProject(id, {
       settings: nextSettings,
       status: 'queued',
-      statusNote:
-        'Queued in Part 1 foundation. Full transcription, Groq Myanmar recap, Nara Mini v1 voice synthesis, and FFmpeg render pipeline run in Part 2.',
+      statusNote: 'Starting Part 2 pipeline...',
+      errorMessage: null,
     });
+
+    void runRecapPipelinePart2(id);
 
     res.json({
       project: updated,
-      part1Notice:
-        'Project saved and queued. Automated movie recap processing will execute once Part 2 pipeline is connected.',
     });
+  });
+
+  router.get('/projects/:id/segments/:segmentId/audio', (req: Request, res: Response) => {
+    const project = getProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({error: 'Project not found.'});
+      return;
+    }
+    const segment = project.segments.find((s) => s.id === String(req.params.segmentId));
+    if (!segment || !segment.audioFilePath) {
+      res.status(404).json({error: 'Segment audio not found.'});
+      return;
+    }
+    const safePath = resolveSafeProjectArtifactPath(project.id, segment.audioFilePath);
+    if (!safePath || !fs.existsSync(safePath)) {
+      res.status(404).json({error: 'Segment audio file missing on server.'});
+      return;
+    }
+    res.setHeader('Content-Type', 'audio/wav');
+    res.sendFile(safePath);
+  });
+
+  router.get('/projects/:id/voiceover', (req: Request, res: Response) => {
+    const project = getProjectById(String(req.params.id));
+    if (!project || !project.combinedVoiceoverPath) {
+      res.status(404).json({error: 'Combined voiceover not available yet.'});
+      return;
+    }
+    const safePath = resolveSafeProjectArtifactPath(
+      project.id,
+      project.combinedVoiceoverPath,
+    );
+    if (!safePath || !fs.existsSync(safePath)) {
+      res.status(404).json({error: 'Voiceover file missing on server.'});
+      return;
+    }
+    res.setHeader('Content-Type', 'audio/wav');
+    res.sendFile(safePath);
+  });
+
+  router.get('/projects/:id/subtitles', (req: Request, res: Response) => {
+    const project = getProjectById(String(req.params.id));
+    if (!project || !project.subtitleFilePath) {
+      res.status(404).json({error: 'Subtitles not available yet.'});
+      return;
+    }
+    const safePath = resolveSafeProjectArtifactPath(project.id, project.subtitleFilePath);
+    if (!safePath || !fs.existsSync(safePath)) {
+      res.status(404).json({error: 'Subtitle file missing on server.'});
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    if (req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${project.title.replace(/[^a-zA-Z0-9_-]/g, '_') || 'nt_recap'}.srt"`,
+      );
+    }
+    res.sendFile(safePath);
   });
 
   router.delete('/projects/:id', (req: Request, res: Response) => {
@@ -426,18 +495,19 @@ export function createApiRouter(): express.Router {
   });
 
   router.post('/tts/test', async (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as {voiceId?: unknown; speed?: unknown};
+    const body = (req.body ?? {}) as {voiceId?: unknown};
     const requestedVoice =
       typeof body.voiceId === 'string' && isVerifiedNaraVoice(body.voiceId)
         ? body.voiceId
         : getPreferences().defaultVoiceId;
-    const speed = typeof body.speed === 'number' ? body.speed : 1.0;
 
-    const result = await testNaraVoiceSynthesis(requestedVoice, speed);
+    const result = await testNaraVoiceSynthesis(requestedVoice);
     res.status(result.statusCode).json({
       ok: result.ok,
       engine: 'Nara Mini v1',
       voice: result.voice,
+      audioBase64: result.audioBase64,
+      durationSeconds: result.durationSeconds,
       message: result.message,
     });
   });

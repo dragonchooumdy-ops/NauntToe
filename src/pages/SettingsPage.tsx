@@ -1,4 +1,4 @@
-import {useState, type FormEvent} from 'react';
+import {useEffect, useState, type FormEvent} from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  fetchSettingsStatus,
   saveSettingsKeys,
   testNaraVoice,
   testProviderConnection,
@@ -46,10 +47,19 @@ export function SettingsPage({
   } | null>(null);
 
   const [testingVoice, setTestingVoice] = useState(false);
+  const [testAudioUrl, setTestAudioUrl] = useState<string | null>(null);
   const [voiceTestResult, setVoiceTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (testAudioUrl) {
+        URL.revokeObjectURL(testAudioUrl);
+      }
+    };
+  }, [testAudioUrl]);
 
   async function handleSaveKeys(event: FormEvent) {
     event.preventDefault();
@@ -163,9 +173,26 @@ export function SettingsPage({
     }
     setTestingVoice(true);
     setVoiceTestResult(null);
+    if (testAudioUrl) {
+      URL.revokeObjectURL(testAudioUrl);
+      setTestAudioUrl(null);
+    }
+
     try {
-      const res = await testNaraVoice(status.defaultVoiceId, 1.0);
+      const res = await testNaraVoice(status.defaultVoiceId);
+      if (res.ok && res.audioBase64) {
+        const bin = atob(res.audioBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], {type: 'audio/wav'});
+        const url = URL.createObjectURL(blob);
+        setTestAudioUrl(url);
+      }
       setVoiceTestResult({ok: res.ok, message: res.message});
+      const freshStatus = await fetchSettingsStatus();
+      onStatusUpdated(freshStatus);
     } catch (error) {
       setVoiceTestResult({
         ok: false,
@@ -210,7 +237,7 @@ export function SettingsPage({
       <div>
         <h1 className="text-xl md:text-2xl font-bold text-white">Settings</h1>
         <p className="text-xs md:text-sm text-slate-400">
-          Backend API keys, Nara Mini v1 availability, and verified connection checks.
+          Backend API keys, Nara Mini v1 ({status?.naraMiniV1.modelId ?? 'YeeNyunn/nara-mini-v1'}), and verified connection checks.
         </p>
       </div>
 
@@ -413,7 +440,13 @@ export function SettingsPage({
                 <h2 className="text-base font-semibold text-white">
                   Nara Mini v1
                 </h2>
-                <p className="text-xs text-amber-300 font-medium">
+                <p
+                  className={`text-xs font-medium ${
+                    status?.naraMiniV1.synthesisVerified
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                  }`}
+                >
                   {status?.naraMiniV1.statusLabel ?? 'Checking model availability...'}
                 </p>
               </div>
@@ -425,27 +458,45 @@ export function SettingsPage({
 
             <dl className="space-y-2 text-xs">
               <div className="flex justify-between gap-4">
-                <dt className="text-slate-400">Model Availability</dt>
-                <dd className="text-slate-200 font-medium">
-                  {status?.naraMiniV1.weightsDetected ? 'Weights Found' : 'Not Installed'}
+                <dt className="text-slate-400">Model ID</dt>
+                <dd className="font-mono text-slate-200">
+                  {status?.naraMiniV1.modelId ?? 'YeeNyunn/nara-mini-v1'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-slate-400">Cached Voices</dt>
+                <dd className="font-mono text-slate-200">
+                  {status?.naraMiniV1.cachedVoices?.length
+                    ? status.naraMiniV1.cachedVoices.join(', ')
+                    : 'None yet'}
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-slate-400">Model Loading Status</dt>
                 <dd className="text-slate-200 font-medium">
-                  {status?.naraMiniV1.loaded ? 'Loaded' : 'Not Loaded'}
+                  {status?.naraMiniV1.loaded
+                    ? `Loaded (${status.naraMiniV1.loadedVoiceId})`
+                    : 'Not Loaded'}
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-slate-400">Synthesis Status</dt>
-                <dd className="text-amber-300 font-medium">
-                  {status?.naraMiniV1.synthesisVerified ? 'Verified' : 'Not Verified (Part 2)'}
+                <dd
+                  className={
+                    status?.naraMiniV1.synthesisVerified
+                      ? 'text-emerald-300 font-medium'
+                      : 'text-amber-300 font-medium'
+                  }
+                >
+                  {status?.naraMiniV1.synthesisVerified ? 'Verified' : 'Not Tested Yet'}
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-slate-400">Free Memory / Storage</dt>
                 <dd className="font-mono text-slate-300">
-                  {status ? `${status.naraMiniV1.freeMemoryMb} MB / ${status.naraMiniV1.freeStorageMb} MB` : '--'}
+                  {status
+                    ? `${status.naraMiniV1.freeMemoryMb} MB / ${status.naraMiniV1.freeStorageMb} MB`
+                    : '--'}
                 </dd>
               </div>
             </dl>
@@ -459,7 +510,7 @@ export function SettingsPage({
               </label>
               <select
                 id="settings-nara-voice"
-                value={status?.defaultVoiceId ?? 'nara-mm-su'}
+                value={status?.defaultVoiceId ?? 'shoon'}
                 onChange={(e) => handleDefaultVoiceChange(e.target.value)}
                 className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#101C36] border border-slate-700/80 text-sm text-white focus:border-cyan-400 focus:outline-none"
               >
@@ -478,7 +529,11 @@ export function SettingsPage({
               className="w-full min-h-[46px] px-4 rounded-xl bg-[#101C36] hover:bg-[#16264A] border border-cyan-500/50 text-cyan-200 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
             >
               <Volume2 className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-              <span>{testingVoice ? 'Checking Nara Mini v1...' : 'Test Voice'}</span>
+              <span>
+                {testingVoice
+                  ? 'Synthesizing Myanmar Voice...'
+                  : 'Test Voice (Nara Mini v1)'}
+              </span>
             </button>
 
             {voiceTestResult && (
@@ -487,16 +542,25 @@ export function SettingsPage({
                 className={`rounded-xl p-3 text-xs flex items-start gap-2 border ${
                   voiceTestResult.ok
                     ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
-                    : 'bg-amber-950/40 border-amber-700/60 text-amber-200'
+                    : 'bg-red-950/40 border-red-700/60 text-red-200'
                 }`}
               >
                 {voiceTestResult.ok ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 ) : (
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
                 )}
                 <span>{voiceTestResult.message}</span>
               </div>
+            )}
+
+            {testAudioUrl && (
+              <audio
+                controls
+                autoPlay
+                src={testAudioUrl}
+                className="w-full h-10"
+              />
             )}
           </div>
 
@@ -542,10 +606,18 @@ export function SettingsPage({
 
               <div className="flex items-center justify-between gap-4">
                 <dt className="text-slate-400">Nara Mini v1</dt>
-                <dd className="text-amber-300 font-medium">
+                <dd
+                  className={
+                    status?.naraMiniV1.synthesisVerified
+                      ? 'text-emerald-300 font-medium'
+                      : 'text-amber-300 font-medium'
+                  }
+                >
                   {status?.naraMiniV1.synthesisVerified
-                    ? 'Verified'
-                    : 'Not Loaded (Part 2)'}
+                    ? 'Synthesis Verified'
+                    : status?.naraMiniV1.weightsDetected
+                      ? 'Cached (Run Test Voice)'
+                      : 'Not Downloaded'}
                 </dd>
               </div>
 

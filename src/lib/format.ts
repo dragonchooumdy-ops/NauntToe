@@ -24,6 +24,15 @@ export function formatDuration(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export function formatTimestampPrecise(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return '00:00.0';
+  }
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`;
+}
+
 export function formatRelativeDate(isoDate: string): string {
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) {
@@ -42,19 +51,29 @@ export function getStatusLabel(status: ProjectStatus): string {
     case 'uploaded':
       return 'Ready in Studio';
     case 'queued':
-      return 'Queued (Part 2 Ready)';
+      return 'Queued';
+    case 'extracting_audio':
+      return 'Extracting Audio';
     case 'transcribing':
       return 'Transcribing';
+    case 'understanding':
+      return 'Analyzing Story';
     case 'scripting':
-      return 'Writing Recap';
+      return 'Writing Burmese Recap';
     case 'synthesizing':
       return 'Synthesizing Voice';
+    case 'subtitling':
+      return 'Creating Subtitles';
+    case 'ready_for_render':
+      return 'Voiceover & SRT Ready';
     case 'rendering':
       return 'Rendering';
     case 'completed':
       return 'Completed';
+    case 'blocked':
+      return 'Model Blocked';
     case 'error':
-      return 'Attention Needed';
+      return 'Pipeline Error';
     default:
       return 'Draft';
   }
@@ -69,7 +88,7 @@ export const SUBTITLE_PREVIEW_PX: Record<SubtitleFontSize, number> = {
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   language: 'my',
   ttsEngine: 'nara-mini-v1',
-  voiceId: 'nara-mm-su',
+  voiceId: 'shoon',
   speechSpeed: 1.0,
   subtitlesEnabled: true,
   subtitleFontSize: 'medium',

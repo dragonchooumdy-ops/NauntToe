@@ -23,7 +23,7 @@ export interface AppPreferences {
   defaultVoiceId: string;
 }
 
-const DEFAULT_VOICE_ID = 'nara-mm-su';
+const DEFAULT_VOICE_ID = 'shoon';
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {

@@ -86,16 +86,30 @@ export async function updateProjectApi(
   return data.project;
 }
 
+export async function fetchProjectById(id: string): Promise<RecapProject> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}`);
+  const data = await parseJson<{project: RecapProject}>(res);
+  return data.project;
+}
+
+export async function fetchSubtitlesText(id: string): Promise<string> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/subtitles`);
+  if (!res.ok) {
+    throw new Error('Unable to load subtitle file.');
+  }
+  return res.text();
+}
+
 export async function startProjectRecapApi(
   id: string,
   settings: StudioSettings,
-): Promise<{project: RecapProject; part1Notice: string}> {
+): Promise<{project: RecapProject}> {
   const res = await fetch(`/api/projects/${encodeURIComponent(id)}/start`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({settings}),
   });
-  return parseJson<{project: RecapProject; part1Notice: string}>(res);
+  return parseJson<{project: RecapProject}>(res);
 }
 
 export async function deleteProjectApi(id: string): Promise<void> {
@@ -138,22 +152,25 @@ export async function testProviderConnection(
 
 export async function testNaraVoice(
   voiceId: string,
-  speed = 1.0,
 ): Promise<{
   ok: boolean;
   engine: string;
   voice: NaraVoiceOption;
+  audioBase64?: string;
+  durationSeconds?: number;
   message: string;
 }> {
   const res = await fetch('/api/tts/test', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({voiceId, speed}),
+    body: JSON.stringify({voiceId}),
   });
   return (await res.json()) as {
     ok: boolean;
     engine: string;
     voice: NaraVoiceOption;
+    audioBase64?: string;
+    durationSeconds?: number;
     message: string;
   };
 }
