@@ -26,11 +26,11 @@ export function formatDuration(seconds: number): string {
 
 export function formatTimestampPrecise(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
-    return '00:00.0';
+    return '00:00.00';
   }
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
-  return `${String(mins).padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`;
+  return `${String(mins).padStart(2, '0')}:${secs.toFixed(2).padStart(5, '0')}`;
 }
 
 export function formatRelativeDate(isoDate: string): string {
@@ -57,9 +57,9 @@ export function getStatusLabel(status: ProjectStatus): string {
     case 'transcribing':
       return 'Transcribing';
     case 'understanding':
-      return 'Analyzing Story';
+      return 'Filtering Dialogue';
     case 'scripting':
-      return 'Writing Burmese Recap';
+      return 'Translating Burmese';
     case 'synthesizing':
       return 'Synthesizing Voice';
     case 'subtitling':

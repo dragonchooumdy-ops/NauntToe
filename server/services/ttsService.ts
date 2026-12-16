@@ -5,7 +5,7 @@ import path from 'node:path';
 import {promisify} from 'node:util';
 import * as ort from 'onnxruntime-node';
 import type {NaraVoiceOption} from '../types.ts';
-import {probeMediaDuration} from './ffmpegService.ts';
+import {applySafeAudioTempoToWav, probeMediaDuration} from './ffmpegService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -310,11 +310,19 @@ export async function loadNaraSession(voiceIdInput: string): Promise<LoadedNaraS
   }
 }
 
-function splitSpeechText(text: string, limit = 200): string[] {
+function splitSpeechText(text: string, limit = 140): string[] {
   const units: string[] = [];
   const sentences = text.split(/(?<=[။!?…\n])\s*/u);
   for (const sentence of sentences) {
-    const clauses = sentence.split(/(?<=၊)\s*/u);
+    const trimmedSentence = sentence.trim();
+    if (!trimmedSentence) {
+      continue;
+    }
+    if (trimmedSentence.length <= limit) {
+      units.push(trimmedSentence);
+      continue;
+    }
+    const clauses = trimmedSentence.split(/(?<=၊)\s*/u);
     for (let clause of clauses) {
       while (clause.length > limit) {
         let cut = clause.lastIndexOf(' ', limit);
@@ -330,20 +338,7 @@ function splitSpeechText(text: string, limit = 200): string[] {
     }
   }
 
-  const pieces: string[] = [];
-  let current = '';
-  for (const unit of units) {
-    if (current && current.length + 1 + unit.length > limit) {
-      pieces.push(current);
-      current = unit;
-    } else {
-      current = `${current} ${unit}`.trim();
-    }
-  }
-  if (current) {
-    pieces.push(current);
-  }
-  return pieces;
+  return units;
 }
 
 async function phonemizePiecesWithOfficialFrontend(
@@ -487,6 +482,8 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   voiceId: string;
   text: string;
   outputPath: string;
+  speechSpeed?: number;
+  interSentencePauseSeconds?: number;
 }): Promise<{
   outputPath: string;
   durationSeconds: number;
@@ -511,7 +508,8 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   );
 
   const chunks: Float32Array[] = [];
-  const pauseSamples = new Float32Array(4800); // 0.2s pause between pieces at 24kHz
+  const pauseSec = Math.min(0.55, Math.max(0.12, params.interSentencePauseSeconds ?? 0.22));
+  const pauseSamples = new Float32Array(Math.round(pauseSec * 24000));
 
   for (const tokens of tokenLists) {
     if (tokens.length === 0) {
@@ -603,12 +601,21 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   const wavBuffer = encodeMonoWav24k(merged);
   fs.writeFileSync(params.outputPath, wavBuffer);
 
-  const probedDuration = await probeMediaDuration(params.outputPath);
-  const measuredDuration =
-    probedDuration > 0 ? probedDuration : Math.round((merged.length / 24000) * 100) / 100;
+  let probedDuration = await probeMediaDuration(params.outputPath);
+  let measuredDuration =
+    probedDuration > 0 ? probedDuration : Math.round((merged.length / 24000) * 1000) / 1000;
 
   if (!fs.existsSync(params.outputPath) || fs.statSync(params.outputPath).size <= 44 || measuredDuration <= 0) {
     throw new Error('Generated Nara Mini v1 audio file failed playability check.');
+  }
+
+  if (typeof params.speechSpeed === 'number' && Math.abs(params.speechSpeed - 1.0) > 0.02) {
+    const fitted = await applySafeAudioTempoToWav(
+      params.outputPath,
+      params.outputPath,
+      params.speechSpeed,
+    );
+    measuredDuration = fitted.durationSeconds;
   }
 
   lastSynthesisVerified = true;

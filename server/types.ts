@@ -78,6 +78,7 @@ export interface RecapSegment {
   index: number;
   sourceStartSeconds: number;
   sourceEndSeconds: number;
+  originalDurationSeconds?: number;
   timelineStartSeconds: number;
   timelineEndSeconds: number;
   originalTranscript: string;
@@ -89,6 +90,8 @@ export interface RecapSegment {
   timingConflict: boolean;
   timingNote: string | null;
   isNonDialogueScene: boolean;
+  compressionRatioApplied?: number | null;
+  rewriteAttempts?: number;
 }
 
 export interface StudioSettings {

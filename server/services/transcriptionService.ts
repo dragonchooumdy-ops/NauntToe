@@ -120,7 +120,7 @@ function groupWordsIntoUtterances(words: TranscriptWord[]): TranscriptUtterance[
     const speakerChanged =
       prev && prev.speakerId && w.speakerId && prev.speakerId !== w.speakerId;
 
-    if (bucket.length > 0 && (gap > 1.0 || speakerChanged)) {
+    if (bucket.length > 0 && (gap > 0.65 || speakerChanged)) {
       utterances.push({
         id: crypto.randomUUID(),
         startSeconds: bucket[0].startSeconds,
@@ -266,8 +266,8 @@ export async function transcribeAudioWithAssemblyAi(
 
   const words: TranscriptWord[] = Array.isArray(finalData.words)
     ? finalData.words.map((w) => ({
-        startSeconds: Math.round((w.start / 1000) * 100) / 100,
-        endSeconds: Math.round((w.end / 1000) * 100) / 100,
+        startSeconds: Math.round(w.start) / 1000,
+        endSeconds: Math.round(w.end) / 1000,
         text: String(w.text ?? '').trim(),
         speakerId: w.speaker ? String(w.speaker) : null,
       }))
@@ -276,13 +276,43 @@ export async function transcribeAudioWithAssemblyAi(
   let utterances: TranscriptUtterance[] = Array.isArray(finalData.utterances)
     ? finalData.utterances
         .filter((u) => String(u.text ?? '').trim().length > 0)
-        .map((u) => ({
-          id: crypto.randomUUID(),
-          startSeconds: Math.round((u.start / 1000) * 100) / 100,
-          endSeconds: Math.round((u.end / 1000) * 100) / 100,
-          text: String(u.text ?? '').trim(),
-          speakerId: u.speaker ? String(u.speaker) : null,
-        }))
+        .map((u) => {
+          const rawStart = Math.round(u.start) / 1000;
+          const rawEnd = Math.round(u.end) / 1000;
+          const speakerId = u.speaker ? String(u.speaker) : null;
+
+          // Tighten utterance boundaries using AssemblyAI word-level timestamps so leading/trailing
+          // silence between character turns is not absorbed into the dialogue window.
+          const insideWords = words.filter(
+            (w) =>
+              w.startSeconds >= rawStart - 0.05 &&
+              w.endSeconds <= rawEnd + 0.05 &&
+              (!speakerId || !w.speakerId || w.speakerId === speakerId),
+          );
+          const fallbackWords =
+            insideWords.length > 0
+              ? insideWords
+              : words.filter(
+                  (w) => w.startSeconds >= rawStart - 0.05 && w.endSeconds <= rawEnd + 0.05,
+                );
+
+          const startSeconds =
+            fallbackWords.length > 0
+              ? Math.max(rawStart, fallbackWords[0].startSeconds)
+              : rawStart;
+          const endSeconds =
+            fallbackWords.length > 0
+              ? Math.min(rawEnd, fallbackWords[fallbackWords.length - 1].endSeconds)
+              : rawEnd;
+
+          return {
+            id: crypto.randomUUID(),
+            startSeconds,
+            endSeconds: endSeconds > startSeconds ? endSeconds : rawEnd,
+            text: String(u.text ?? '').trim(),
+            speakerId,
+          };
+        })
     : [];
 
   if (utterances.length === 0 && words.length > 0) {

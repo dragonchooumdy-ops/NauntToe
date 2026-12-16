@@ -672,12 +672,12 @@ export function ProcessPage({
             </div>
           )}
 
-          {/* Segment-Based Burmese Recap & Measured Audio Timing */}
+          {/* Segment-Based Burmese Dialogue & Measured Audio Timing */}
           {project.segments.length > 0 && (
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base md:text-lg font-semibold text-white">
-                  Burmese Recap Segments ({project.segments.length})
+                  Burmese Dialogue Segments ({project.segments.length})
                 </h2>
                 {project.storySummary && (
                   <p className="text-xs text-slate-400 max-w-2xl">
@@ -687,47 +687,59 @@ export function ProcessPage({
               </div>
 
               <div className="rounded-2xl bg-[#0B1325] border border-slate-800/90 divide-y divide-slate-800/70">
-                {project.segments.map((seg) => (
-                  <div key={seg.id} className="p-4 md:p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-400">
-                      <span>
-                        Segment {seg.index + 1} · Source{' '}
-                        {formatTimestampPrecise(seg.sourceStartSeconds)}–
-                        {formatTimestampPrecise(seg.sourceEndSeconds)}
-                      </span>
-                      <span className="text-cyan-300">
-                        Voiceover{' '}
-                        {formatTimestampPrecise(seg.timelineStartSeconds)}–
-                        {formatTimestampPrecise(seg.timelineEndSeconds)} (
-                        {seg.audioDurationSeconds.toFixed(2)}s)
-                      </span>
-                    </div>
+                {project.segments.map((seg) => {
+                  const origDur =
+                    seg.originalDurationSeconds ??
+                    Math.max(0, seg.sourceEndSeconds - seg.sourceStartSeconds);
+                  return (
+                    <div key={seg.id} className="p-4 md:p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-400">
+                        <span>
+                          Segment {seg.index + 1}
+                          {seg.speakerId ? ` · Speaker ${seg.speakerId}` : ''} · Original{' '}
+                          {formatTimestampPrecise(seg.sourceStartSeconds)}–
+                          {formatTimestampPrecise(seg.sourceEndSeconds)} ({origDur.toFixed(2)}s)
+                        </span>
+                        <span className="text-cyan-300">
+                          Voiceover{' '}
+                          {formatTimestampPrecise(seg.timelineStartSeconds)}–
+                          {formatTimestampPrecise(seg.timelineEndSeconds)} (
+                          {seg.audioDurationSeconds.toFixed(2)}s)
+                          {seg.rewriteAttempts && seg.rewriteAttempts > 0
+                            ? ` · ${seg.rewriteAttempts} concise fit`
+                            : ''}
+                          {seg.compressionRatioApplied && seg.compressionRatioApplied > 1.01
+                            ? ` · ${seg.compressionRatioApplied.toFixed(2)}x tempo`
+                            : ''}
+                        </span>
+                      </div>
 
-                    <p className="text-sm md:text-base text-white leading-relaxed">
-                      {seg.burmeseText}
-                    </p>
-
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Source: {seg.originalTranscript}
-                    </p>
-
-                    {seg.timingConflict && seg.timingNote && (
-                      <p className="text-xs text-amber-300 flex items-start gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-                        <span>{seg.timingNote}</span>
+                      <p className="text-sm md:text-base text-white leading-relaxed">
+                        {seg.burmeseText}
                       </p>
-                    )}
 
-                    {seg.audioUrl && (
-                      <audio
-                        controls
-                        preload="none"
-                        src={seg.audioUrl}
-                        className="w-full max-w-md h-9"
-                      />
-                    )}
-                  </div>
-                ))}
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        Original Dialogue: {seg.originalTranscript}
+                      </p>
+
+                      {seg.timingConflict && seg.timingNote && (
+                        <p className="text-xs text-amber-300 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                          <span>{seg.timingNote}</span>
+                        </p>
+                      )}
+
+                      {seg.audioUrl && (
+                        <audio
+                          controls
+                          preload="none"
+                          src={seg.audioUrl}
+                          className="w-full max-w-md h-9"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           )}

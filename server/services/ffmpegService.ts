@@ -84,7 +84,7 @@ export async function probeMediaDuration(filePath: string): Promise<number> {
       {timeout: 8000},
     );
     const parsed = Number.parseFloat(stdout.trim());
-    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 1000) / 1000 : 0;
   } catch {
     return 0;
   }
@@ -264,20 +264,76 @@ function escapeFfmpegFilterPath(filePath: string): string {
     .replace(/;/g, '\\;');
 }
 
+export const MAX_SAFE_DIALOGUE_ATEMPO = 1.18;
+
+/**
+ * Applies mild, explicitly bounded FFmpeg tempo adjustment to fit a segment inside its
+ * original dialogue window without distorting natural Myanmar voice quality.
+ */
+export async function applySafeAudioTempoToWav(
+  inputWavPath: string,
+  outputWavPath: string,
+  tempoFactor: number,
+): Promise<{outputPath: string; durationSeconds: number; appliedTempo: number}> {
+  if (!fs.existsSync(inputWavPath)) {
+    throw new Error('Source WAV file for tempo fitting does not exist.');
+  }
+  const safeTempo = Math.min(
+    MAX_SAFE_DIALOGUE_ATEMPO,
+    Math.max(0.75, Math.round(tempoFactor * 10000) / 10000),
+  );
+
+  const tmpOut = `${outputWavPath}.tempo.wav`;
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inputWavPath,
+      '-filter:a',
+      `atempo=${safeTempo.toFixed(4)}`,
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-c:a',
+      'pcm_s16le',
+      tmpOut,
+    ],
+    {timeout: 30000},
+  );
+
+  if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size <= 44) {
+    throw new Error('FFmpeg tempo fitting failed to produce a valid WAV file.');
+  }
+
+  fs.renameSync(tmpOut, outputWavPath);
+  const measured = await probeMediaDuration(outputWavPath);
+  if (measured <= 0) {
+    throw new Error('Tempo-fitted WAV failed FFprobe duration validation.');
+  }
+
+  return {
+    outputPath: outputWavPath,
+    durationSeconds: measured,
+    appliedTempo: safeTempo,
+  };
+}
+
 function buildAudioDuckingFilter(segments: RecapSegment[]): string {
   const activeIntervals = segments
     .filter((seg) => seg.audioDurationSeconds > 0 && seg.timelineEndSeconds > seg.timelineStartSeconds)
     .map((seg) => {
-      const start = Math.max(0, seg.timelineStartSeconds - 0.12).toFixed(2);
-      const end = (seg.timelineEndSeconds + 0.12).toFixed(2);
+      const start = Math.max(0, seg.timelineStartSeconds - 0.14).toFixed(3);
+      const end = (seg.timelineEndSeconds + 0.14).toFixed(3);
       return `between(t,${start},${end})`;
     });
 
   if (activeIntervals.length === 0) {
-    return 'volume=0.25';
+    return 'volume=0.55';
   }
   const condition = activeIntervals.join('+');
-  return `volume='if(gt(${condition},0),0.06,0.35)':eval=frame`;
+  return `volume='if(gt(${condition},0),0.08,0.62)':eval=frame`;
 }
 
 export async function validateFinalMp4(
@@ -476,7 +532,7 @@ export async function renderRecapVideo(params: {
     const duckExpr = buildAudioDuckingFilter(params.segments);
     const origPad =
       padVideoSeconds > 0.08 ? `,apad=whole_dur=${targetDuration.toFixed(3)}` : '';
-    audioChain = `${voChain};[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,${duckExpr}${origPad}[orig];[orig][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]`;
+    audioChain = `${voChain};[vo]asplit=2[vo_mix][vo_sc];[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,${duckExpr}${origPad}[orig];[orig][vo_sc]sidechaincompress=threshold=0.012:ratio=12:attack=20:release=260:makeup=1[orig_ducked];[orig_ducked][vo_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]`;
   } else {
     audioChain = `${voChain};[vo]anull[outa]`;
   }

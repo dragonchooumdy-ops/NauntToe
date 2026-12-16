@@ -16,6 +16,8 @@ import type {
   RecapSegment,
 } from '../types.ts';
 import {
+  MAX_SAFE_DIALOGUE_ATEMPO,
+  applySafeAudioTempoToWav,
   assembleVoiceoverTimelineWav,
   extractAudioForTranscription,
   renderRecapVideo,
@@ -81,15 +83,15 @@ function freshStagesForRun(): PipelineStageState[] {
     },
     {
       id: 'understand_story',
-      label: 'Understanding movie story',
+      label: 'Filtering character dialogue',
       status: 'pending',
-      detail: 'Queued for Groq chronological story analysis.',
+      detail: 'Queued for Groq dialogue identification and timestamp verification.',
     },
     {
       id: 'generate_recap',
-      label: 'Generating Burmese recap',
+      label: 'Translating everyday Burmese dialogue',
       status: 'pending',
-      detail: 'Queued for spoken Burmese recap generation.',
+      detail: 'Queued for natural conversational Myanmar dialogue translation.',
     },
     {
       id: 'generate_voiceover',
@@ -338,17 +340,17 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       pipelineStages: stages,
     });
 
-    // Stage 4: Story understanding with Groq
+    // Stage 4: Dialogue identification & timestamp filtering with Groq
     currentStage = 'understand_story';
     stages = updateStageList(
       stages,
       'understand_story',
       'in_progress',
-      'Analyzing chronological story flow and grouping scenes with Groq...',
+      'Identifying spoken character dialogue and excluding non-dialogue audio...',
     );
     commit({
       status: 'understanding',
-      statusNote: 'Understanding movie story and scene order with Groq...',
+      statusNote: 'Filtering original character dialogue with Groq...',
       pipelineStages: stages,
     });
 
@@ -358,28 +360,33 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       durationSeconds: latestProject.durationSeconds,
     });
 
+    const filterDetail =
+      storyPlan.excludedNonDialogueCount > 0
+        ? `Isolated ${storyPlan.plannedSegments.length} dialogue segment(s) (excluded ${storyPlan.excludedNonDialogueCount} non-dialogue utterance(s)).`
+        : `Isolated ${storyPlan.plannedSegments.length} spoken character dialogue segment(s).`;
+
     stages = updateStageList(
       stages,
       'understand_story',
       'completed',
-      `Grouped transcript into ${storyPlan.plannedSegments.length} chronological story segments.`,
+      filterDetail,
     );
     commit({
       storySummary: storyPlan.storySummary,
       pipelineStages: stages,
     });
 
-    // Stage 5: Burmese recap generation with Groq
+    // Stage 5: Natural everyday Burmese dialogue translation with Groq
     currentStage = 'generate_recap';
     stages = updateStageList(
       stages,
       'generate_recap',
       'in_progress',
-      `Writing conversational Myanmar recap for ${storyPlan.plannedSegments.length} segments...`,
+      `Translating ${storyPlan.plannedSegments.length} dialogue segment(s) into everyday spoken Burmese...`,
     );
     commit({
       status: 'scripting',
-      statusNote: 'Generating natural spoken Burmese recap...',
+      statusNote: 'Translating character dialogue into natural everyday Burmese...',
       pipelineStages: stages,
     });
 
@@ -392,14 +399,14 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       stages,
       'generate_recap',
       'completed',
-      `Generated ${recapSegments.length} Burmese recap segments.`,
+      `Translated ${recapSegments.length} Burmese dialogue segment(s).`,
     );
     commit({
       segments: recapSegments,
       pipelineStages: stages,
     });
 
-    // Stage 6: Nara Mini v1 voiceover + FFprobe timing verification
+    // Stage 6: Nara Mini v1 voiceover + exact original-dialogue timeline synchronization
     currentStage = 'generate_voiceover';
     const modelStatus = getNaraModelStatus();
     if (!modelStatus.available) {
@@ -407,17 +414,18 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
     }
 
     const selectedVoiceId = latestProject.settings.voiceId;
+    const userSpeechSpeed = latestProject.settings.speechSpeed || 1.0;
     stages = updateStageList(
       stages,
       'generate_voiceover',
       'in_progress',
-      `Loading Nara Mini v1 (${selectedVoiceId}) and synthesizing Burmese segments...`,
+      `Loading Nara Mini v1 (${selectedVoiceId}) and dubbing dialogue segments...`,
       0,
       recapSegments.length,
     );
     commit({
       status: 'synthesizing',
-      statusNote: `Synthesizing Myanmar voiceover with Nara Mini v1 (${selectedVoiceId})...`,
+      statusNote: `Generating Nara Mini v1 Burmese dialogue (${selectedVoiceId})...`,
       pipelineStages: stages,
     });
 
@@ -426,59 +434,104 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
 
     for (let i = 0; i < recapSegments.length; i++) {
       const seg = recapSegments[i];
-      const nextSeg = recapSegments[i + 1];
       const segAudioPath = path.join(segmentsDir, `segment_${i + 1}.wav`);
+      const originalDurationSeconds =
+        Math.round(Math.max(0.1, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000;
+
+      const targetStart = Math.max(seg.sourceStartSeconds, cursorSeconds);
+      const windowEnd = Math.max(targetStart + 0.15, seg.sourceEndSeconds);
+      const maxWindowDuration =
+        Math.round(Math.max(0.15, windowEnd - targetStart) * 1000) / 1000;
+      const pauseForWindow = originalDurationSeconds >= 10 ? 0.3 : 0.18;
 
       let currentText = seg.burmeseText;
+      let rewriteAttempts = 0;
+      let compressionRatioApplied: number | null = null;
       let synth = await synthesizeBurmeseSpeechToWav({
         voiceId: selectedVoiceId,
         text: currentText,
         outputPath: segAudioPath,
+        speechSpeed: userSpeechSpeed,
+        interSentencePauseSeconds: pauseForWindow,
       });
 
-      const targetStart = Math.max(seg.sourceStartSeconds, cursorSeconds);
-      const sourceSpan = Math.max(2, seg.sourceEndSeconds - seg.sourceStartSeconds);
-      const availableUntilNext = nextSeg
-        ? Math.max(sourceSpan, nextSeg.sourceStartSeconds - targetStart)
-        : Math.max(sourceSpan, (latestProject.durationSeconds || seg.sourceEndSeconds) - targetStart);
-
-      let timingConflict = false;
-      let timingNote: string | null = null;
-
-      // If generated Burmese speech is noticeably longer than available window, try condensing once
-      if (synth.durationSeconds > availableUntilNext + 1.0 && availableUntilNext >= 2.0) {
+      // Step 7.1–7.6: If voiceover exceeds original dialogue window, rewrite concisely & re-measure (up to 2 attempts)
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (synth.durationSeconds <= maxWindowDuration + 0.05) {
+          break;
+        }
         try {
+          const targetRewriteMax = Math.max(
+            0.5,
+            Math.round(maxWindowDuration * 0.9 * 100) / 100,
+          );
           const condensed = await condenseBurmeseSegmentWithGroq({
             originalTranscript: seg.originalTranscript,
             currentBurmeseText: currentText,
-            targetMaxSeconds: Math.max(1.8, Math.round((availableUntilNext - 0.3) * 10) / 10),
+            targetMaxSeconds: targetRewriteMax,
             currentDurationSeconds: synth.durationSeconds,
+            attempt,
           });
           if (condensed && condensed !== currentText) {
+            rewriteAttempts++;
             currentText = condensed;
             synth = await synthesizeBurmeseSpeechToWav({
               voiceId: selectedVoiceId,
               text: currentText,
               outputPath: segAudioPath,
+              speechSpeed: userSpeechSpeed,
+              interSentencePauseSeconds: 0.14,
             });
+          } else {
+            break;
           }
         } catch {
-          // Keep original synthesis if condensing call fails
+          break;
         }
       }
 
-      if (synth.durationSeconds > availableUntilNext + 1.0) {
-        timingConflict = true;
-        timingNote = `Speech (${synth.durationSeconds.toFixed(2)}s) exceeds source window (${availableUntilNext.toFixed(2)}s); placed sequentially without overlap.`;
+      // Step 7 mild safe time compression only within MAX_SAFE_DIALOGUE_ATEMPO (1.18x)
+      if (synth.durationSeconds > maxWindowDuration + 0.05) {
+        const neededTempo = synth.durationSeconds / maxWindowDuration;
+        const effectiveTempo = userSpeechSpeed * neededTempo;
+        if (
+          neededTempo > 1.0 &&
+          neededTempo <= MAX_SAFE_DIALOGUE_ATEMPO &&
+          effectiveTempo <= MAX_SAFE_DIALOGUE_ATEMPO
+        ) {
+          try {
+            const fitted = await applySafeAudioTempoToWav(
+              segAudioPath,
+              segAudioPath,
+              neededTempo,
+            );
+            synth = {
+              outputPath: fitted.outputPath,
+              durationSeconds: fitted.durationSeconds,
+              sampleCount: synth.sampleCount,
+            };
+            compressionRatioApplied = Math.round(effectiveTempo * 1000) / 1000;
+          } catch {
+            // Keep natural un-compressed synthesis if tempo helper fails
+          }
+        }
       }
 
-      const timelineStartSeconds = Math.round(targetStart * 100) / 100;
+      let timingConflict = false;
+      let timingNote: string | null = null;
+      if (synth.durationSeconds > maxWindowDuration + 0.08) {
+        timingConflict = true;
+        timingNote = `Burmese speech (${synth.durationSeconds.toFixed(2)}s) exceeds original dialogue window (${maxWindowDuration.toFixed(2)}s) after ${rewriteAttempts} concise rewrite(s) and exceeds safe ${MAX_SAFE_DIALOGUE_ATEMPO}x tempo limit.`;
+      }
+
+      const timelineStartSeconds = Math.round(targetStart * 1000) / 1000;
       const timelineEndSeconds =
-        Math.round((timelineStartSeconds + synth.durationSeconds) * 100) / 100;
-      cursorSeconds = timelineEndSeconds + 0.15;
+        Math.round((timelineStartSeconds + synth.durationSeconds) * 1000) / 1000;
+      cursorSeconds = timelineEndSeconds + 0.03;
 
       const updatedSeg: RecapSegment = {
         ...seg,
+        originalDurationSeconds,
         burmeseText: currentText,
         timelineStartSeconds,
         timelineEndSeconds,
@@ -487,6 +540,8 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
         audioUrl: `/api/projects/${projectId}/segments/${encodeURIComponent(seg.id)}/audio`,
         timingConflict,
         timingNote,
+        compressionRatioApplied,
+        rewriteAttempts,
       };
       synthesizedSegments.push(updatedSeg);
 

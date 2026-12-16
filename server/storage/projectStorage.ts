@@ -69,15 +69,15 @@ export function createInitialPipelineStages(): PipelineStageState[] {
     },
     {
       id: 'understand_story',
-      label: 'Understanding movie story',
+      label: 'Filtering character dialogue',
       status: 'pending',
-      detail: 'Waiting for Groq chronological story analysis.',
+      detail: 'Waiting for Groq dialogue identification and timestamp verification.',
     },
     {
       id: 'generate_recap',
-      label: 'Generating Burmese recap',
+      label: 'Translating everyday Burmese dialogue',
       status: 'pending',
-      detail: 'Waiting for conversational Myanmar recap segments.',
+      detail: 'Waiting for natural conversational Myanmar dialogue translation.',
     },
     {
       id: 'generate_voiceover',
@@ -173,7 +173,15 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     extractedAudioPath: raw.extractedAudioPath ?? null,
     transcript: raw.transcript ?? null,
     storySummary: raw.storySummary ?? null,
-    segments: Array.isArray(raw.segments) ? raw.segments : [],
+    segments: Array.isArray(raw.segments)
+      ? raw.segments.map((seg) => ({
+          ...seg,
+          originalDurationSeconds:
+            typeof seg.originalDurationSeconds === 'number'
+              ? seg.originalDurationSeconds
+              : Math.round(Math.max(0, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000,
+        }))
+      : [],
     subtitleFilePath: raw.subtitleFilePath ?? null,
     subtitleUrl: raw.subtitleUrl ?? null,
     combinedVoiceoverPath: raw.combinedVoiceoverPath ?? null,
