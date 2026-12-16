@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  createPart3PendingStages,
   getProjectArtifactDir,
   getProjectById,
+  resolveSafeProjectArtifactPath,
   resolveSafeUploadPath,
   updateProject,
 } from '../storage/projectStorage.ts';
@@ -16,6 +18,7 @@ import type {
 import {
   assembleVoiceoverTimelineWav,
   extractAudioForTranscription,
+  renderRecapVideo,
 } from './ffmpegService.ts';
 import {
   condenseBurmeseSegmentWithGroq,
@@ -100,7 +103,155 @@ function freshStagesForRun(): PipelineStageState[] {
       status: 'pending',
       detail: 'Queued for measured-timing SRT subtitle creation.',
     },
+    ...createPart3PendingStages(),
   ];
+}
+
+async function executePart3RenderStages(params: {
+  projectId: string;
+  initialStages: PipelineStageState[];
+  setCurrentStage: (stage: PipelineStageId) => void;
+}): Promise<void> {
+  const {projectId, setCurrentStage} = params;
+  let stages = [...params.initialStages];
+
+  const commit = (patch: Partial<RecapProject>) => {
+    updateProject(projectId, patch);
+  };
+
+  const project = getProjectById(projectId);
+  if (!project) {
+    throw new Error('Project not found.');
+  }
+
+  const videoPath = resolveSafeUploadPath(project.storedFilename);
+  if (!videoPath || !fs.existsSync(videoPath)) {
+    throw new Error('Original uploaded video file is missing.');
+  }
+
+  const voiceoverPath = resolveSafeProjectArtifactPath(
+    projectId,
+    project.combinedVoiceoverPath,
+  );
+  if (!voiceoverPath || !fs.existsSync(voiceoverPath)) {
+    throw new Error(
+      'Synchronized Nara Mini v1 voiceover track is missing. Please re-run the recap pipeline.',
+    );
+  }
+
+  const artifactDir = getProjectArtifactDir(projectId);
+  const subtitleFilePath = path.join(artifactDir, 'subtitles.srt');
+  if (project.segments.length > 0) {
+    writeSubtitlesSrtFile(project.segments, subtitleFilePath);
+  }
+
+  const finalMp4Path = path.join(artifactDir, 'final_recap.mp4');
+  const stageOrder: Array<
+    'prepare_video' | 'sync_voiceover' | 'render_subtitles' | 'encode_mp4' | 'validate_mp4'
+  > = [
+    'prepare_video',
+    'sync_voiceover',
+    'render_subtitles',
+    'encode_mp4',
+    'validate_mp4',
+  ];
+
+  let activeStageIndex = -1;
+
+  const validated = await renderRecapVideo({
+    inputVideoPath: videoPath,
+    voiceoverAudioPath: voiceoverPath,
+    segments: project.segments,
+    subtitleSrtPath: subtitleFilePath,
+    subtitlesEnabled: project.settings.subtitlesEnabled,
+    subtitleFontSize: project.settings.subtitleFontSize,
+    subtitleColor: project.settings.subtitleColor,
+    outputPath: finalMp4Path,
+    onStageProgress: (stageId, detail, progressCurrent, progressTotal) => {
+      setCurrentStage(stageId);
+      const nextIdx = stageOrder.indexOf(stageId);
+
+      // Mark any prior Part 3 stages as completed when advancing
+      for (let idx = 0; idx < nextIdx; idx++) {
+        const prevId = stageOrder[idx];
+        const prevObj = stages.find((s) => s.id === prevId);
+        if (prevObj && prevObj.status !== 'completed') {
+          stages = updateStageList(
+            stages,
+            prevId,
+            'completed',
+            prevObj.detail,
+            prevObj.progressCurrent,
+            prevObj.progressTotal,
+          );
+        }
+      }
+
+      if (nextIdx > activeStageIndex) {
+        activeStageIndex = nextIdx;
+      }
+
+      stages = updateStageList(
+        stages,
+        stageId,
+        'in_progress',
+        detail,
+        progressCurrent,
+        progressTotal,
+      );
+
+      commit({
+        status: 'rendering',
+        statusNote: detail,
+        pipelineStages: stages,
+      });
+    },
+  });
+
+  // Mark validate_mp4 and any earlier render stages completed
+  stages = updateStageList(
+    stages,
+    'validate_mp4',
+    'completed',
+    `Validated ${validated.width}x${validated.height} MP4 (${validated.videoCodec.toUpperCase()} / ${validated.audioCodec.toUpperCase()}, ${validated.durationSeconds.toFixed(1)}s).`,
+  );
+
+  // Clean up temporary transcription extraction WAV safely after final MP4 validation succeeds
+  const extractedPath = resolveSafeProjectArtifactPath(
+    projectId,
+    project.extractedAudioPath,
+  );
+  if (extractedPath && fs.existsSync(extractedPath)) {
+    try {
+      fs.unlinkSync(extractedPath);
+    } catch {
+      // ignore non-critical temp cleanup error
+    }
+  }
+
+  const conflictCount = project.segments.filter((s) => s.timingConflict).length;
+
+  commit({
+    status: 'completed',
+    statusNote:
+      conflictCount > 0
+        ? `Final MP4 rendered and validated (${validated.durationSeconds.toFixed(1)}s). ${conflictCount} segment(s) had timeline overflow notices.`
+        : `Final MP4 rendered and validated (${validated.width}x${validated.height}, ${validated.durationSeconds.toFixed(1)}s). Ready to preview and download.`,
+    finalMp4Path,
+    finalMp4Url: `/api/projects/${projectId}/final-video`,
+    finalDownloadUrl: `/api/projects/${projectId}/download`,
+    finalVideoDurationSeconds: validated.durationSeconds,
+    finalFileSize: validated.fileSize,
+    finalWidth: validated.width,
+    finalHeight: validated.height,
+    finalVideoCodec: validated.videoCodec,
+    finalAudioCodec: validated.audioCodec,
+    extractedAudioPath: null,
+    subtitleFilePath,
+    subtitleUrl: `/api/projects/${projectId}/subtitles`,
+    errorMessage: null,
+    pipelineStages: stages,
+  });
 }
 
 export async function runRecapPipelinePart2(projectId: string): Promise<void> {
@@ -402,22 +553,32 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
 
     commit({
       status: 'ready_for_render',
-      statusNote:
-        'Part 2 complete: transcript, Burmese recap segments, Nara Mini v1 voiceover, and SRT subtitles are ready. Final MP4 video rendering is scheduled for Part 3.',
+      statusNote: 'Voiceover & SRT ready. Proceeding to final MP4 rendering...',
       subtitleFilePath: srtResult.outputSrtPath,
       subtitleUrl: `/api/projects/${projectId}/subtitles`,
       errorMessage: null,
       pipelineStages: stages,
+    });
+
+    // Part 3: Render, burn Myanmar Unicode subtitles, encode MP4, and validate with FFprobe
+    await executePart3RenderStages({
+      projectId,
+      initialStages: stages,
+      setCurrentStage: (stage) => {
+        currentStage = stage;
+      },
     });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Pipeline execution failed.';
     const isBlocked =
       currentStage === 'generate_voiceover' &&
-      (/insufficient|not loaded|unavailable|onnx/i.test(message));
+      /insufficient|not loaded|unavailable|onnx/i.test(message);
 
-    stages = updateStageList(
-      stages,
+    const currentProject = getProjectById(projectId);
+    const baseStages = currentProject?.pipelineStages ?? stages;
+    const failedStages = updateStageList(
+      baseStages,
       currentStage,
       isBlocked ? 'blocked' : 'failed',
       message,
@@ -427,9 +588,61 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       status: isBlocked ? 'blocked' : 'error',
       statusNote: message,
       errorMessage: message,
-      pipelineStages: stages,
+      pipelineStages: failedStages,
     });
   } finally {
     runningJobs.delete(projectId);
   }
 }
+
+export async function runRenderPipelinePart3Only(projectId: string): Promise<void> {
+  if (runningJobs.has(projectId)) {
+    return;
+  }
+
+  const initial = getProjectById(projectId);
+  if (!initial) {
+    return;
+  }
+
+  runningJobs.add(projectId);
+  let currentStage: PipelineStageId = 'prepare_video';
+
+  const part2Stages = initial.pipelineStages.slice(0, 7);
+  const resetStages: PipelineStageState[] = [
+    ...part2Stages,
+    ...createPart3PendingStages(),
+  ];
+
+  updateProject(projectId, {
+    status: 'rendering',
+    statusNote: 'Preparing final MP4 render...',
+    errorMessage: null,
+    pipelineStages: resetStages,
+  });
+
+  try {
+    await executePart3RenderStages({
+      projectId,
+      initialStages: resetStages,
+      setCurrentStage: (stage) => {
+        currentStage = stage;
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : 'Final MP4 rendering failed.';
+    const latest = getProjectById(projectId);
+    const baseStages = latest?.pipelineStages ?? resetStages;
+    const failedStages = updateStageList(baseStages, currentStage, 'failed', message);
+    updateProject(projectId, {
+      status: 'error',
+      statusNote: message,
+      errorMessage: message,
+      pipelineStages: failedStages,
+    });
+  } finally {
+    runningJobs.delete(projectId);
+  }
+}
+

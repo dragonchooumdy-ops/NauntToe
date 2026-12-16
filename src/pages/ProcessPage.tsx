@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -10,12 +10,15 @@ import {
   FolderKanban,
   Loader2,
   RefreshCw,
+  Video,
   XCircle,
 } from 'lucide-react';
 import {
   fetchProjectById,
   fetchSubtitlesText,
+  renderProjectApi,
   startProjectRecapApi,
+  verifyAndDownloadFinalMp4,
 } from '../lib/api';
 import {
   formatDuration,
@@ -45,6 +48,7 @@ const ACTIVE_STATUSES = new Set([
   'scripting',
   'synthesizing',
   'subtitling',
+  'rendering',
 ]);
 
 function StageIcon({status}: {status: PipelineStageStatus}) {
@@ -101,12 +105,37 @@ export function ProcessPage({
   onNavigate,
   onProjectUpdated,
 }: ProcessPageProps) {
+  const finalVideoRef = useRef<HTMLVideoElement | null>(null);
+  const finalPlaybackTimeRef = useRef<number>(0);
+  const lastPreviewUrlRef = useRef<string | null>(null);
+
   const [retrying, setRetrying] = useState(false);
+  const [renderingOnly, setRenderingOnly] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const [downloadingMp4, setDownloadingMp4] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [finalPlaybackSeconds, setFinalPlaybackSeconds] = useState(0);
   const [srtPreview, setSrtPreview] = useState<string | null>(null);
   const [showSrt, setShowSrt] = useState(false);
 
   const isRunning = Boolean(project && ACTIVE_STATUSES.has(project.status));
+
+  const finalPreviewSrc =
+    project?.status === 'completed' && project.finalMp4Url
+      ? `${project.finalMp4Url}?v=${encodeURIComponent(project.updatedAt)}`
+      : null;
+
+  // Reset stored final preview position only when switching projects or when final video is re-rendered
+  useEffect(() => {
+    if (lastPreviewUrlRef.current !== finalPreviewSrc) {
+      lastPreviewUrlRef.current = finalPreviewSrc;
+      finalPlaybackTimeRef.current = 0;
+      setFinalPlaybackSeconds(0);
+      setPreviewError(null);
+      setDownloadError(null);
+    }
+  }, [finalPreviewSrc]);
 
   // Poll real backend pipeline progress while active
   useEffect(() => {
@@ -119,7 +148,7 @@ export function ProcessPage({
         .catch(() => {
           // Keep polling quietly on transient hiccup
         });
-    }, 1500);
+    }, 1200);
     return () => window.clearInterval(timer);
   }, [project?.id, isRunning, onProjectUpdated]);
 
@@ -134,7 +163,7 @@ export function ProcessPage({
       .catch(() => setSrtPreview(null));
   }, [project?.id, project?.subtitleUrl]);
 
-  async function handleRetry() {
+  async function handleRetryFull() {
     if (!project) {
       return;
     }
@@ -145,10 +174,54 @@ export function ProcessPage({
       onProjectUpdated(res.project);
     } catch (error) {
       setRetryError(
-        error instanceof Error ? error.message : 'Unable to retry pipeline.',
+        error instanceof Error ? error.message : 'Unable to start pipeline.',
       );
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function handleRenderOnly() {
+    if (!project) {
+      return;
+    }
+    setRenderingOnly(true);
+    setRetryError(null);
+    try {
+      const res = await renderProjectApi(project.id, project.settings);
+      onProjectUpdated(res.project);
+    } catch (error) {
+      setRetryError(
+        error instanceof Error ? error.message : 'Unable to render final MP4.',
+      );
+    } finally {
+      setRenderingOnly(false);
+    }
+  }
+
+  async function handleDownloadFinalMp4() {
+    if (!project?.finalDownloadUrl) {
+      return;
+    }
+    setDownloadingMp4(true);
+    setDownloadError(null);
+    try {
+      const asciiSlug =
+        project.title
+          .normalize('NFKD')
+          .replace(/[^\x20-\x7E]/g, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'nt_recap';
+      await verifyAndDownloadFinalMp4(
+        project.finalDownloadUrl,
+        `${asciiSlug}_nt_recap.mp4`,
+      );
+    } catch (error) {
+      setDownloadError(
+        error instanceof Error ? error.message : 'MP4 download failed.',
+      );
+    } finally {
+      setDownloadingMp4(false);
     }
   }
 
@@ -157,40 +230,75 @@ export function ProcessPage({
     project?.settings.voiceId ??
     'Shoon (Female)';
 
-  const canRetry = Boolean(
+  const hasPart2Artifacts = Boolean(
+    project?.combinedVoiceoverUrl && project.segments.length > 0,
+  );
+
+  const canRenderOnly = Boolean(
     project &&
+      hasPart2Artifacts &&
+      !isRunning &&
+      (project.status === 'ready_for_render' ||
+        project.status === 'completed' ||
+        project.status === 'error'),
+  );
+
+  const canRetryFull = Boolean(
+    project &&
+      !isRunning &&
       (project.status === 'error' ||
         project.status === 'blocked' ||
         project.status === 'uploaded' ||
-        project.status === 'ready_for_render') &&
-      !isRunning,
+        project.status === 'ready_for_render' ||
+        project.status === 'completed'),
   );
+
+  const conflictSegments = (project?.segments ?? []).filter((s) => s.timingConflict);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-xl md:text-2xl font-bold text-white">Process</h1>
           <p className="text-xs md:text-sm text-slate-400">
-            Live pipeline execution, Burmese recap segments, Nara Mini v1 audio, and SRT subtitles.
+            Live pipeline execution, MP4 rendering, final preview, and download.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {canRetry && (
+        <div className="flex flex-wrap items-center gap-2">
+          {canRenderOnly && (
             <button
               type="button"
-              disabled={retrying}
-              onClick={handleRetry}
+              disabled={renderingOnly || retrying}
+              onClick={handleRenderOnly}
+              className="min-h-[44px] px-4 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap disabled:opacity-50"
+            >
+              <Video className="w-4 h-4" aria-hidden="true" />
+              <span>
+                {renderingOnly
+                  ? 'Starting Render...'
+                  : project?.status === 'completed'
+                    ? 'Re-render MP4'
+                    : project?.status === 'error'
+                      ? 'Retry Render'
+                      : 'Render MP4'}
+              </span>
+            </button>
+          )}
+          {canRetryFull && (
+            <button
+              type="button"
+              disabled={retrying || renderingOnly}
+              onClick={handleRetryFull}
               className="min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap disabled:opacity-50"
             >
               <RefreshCw className="w-4 h-4" aria-hidden="true" />
               <span>
                 {retrying
                   ? 'Starting...'
-                  : project?.status === 'ready_for_render'
-                    ? 'Re-run Pipeline'
-                    : 'Retry'}
+                  : project?.status === 'completed'
+                    ? 'Re-run All'
+                    : 'Retry All'}
               </span>
             </button>
           )}
@@ -208,7 +316,7 @@ export function ProcessPage({
       {retryError && (
         <div
           role="alert"
-          className="rounded-xl bg-red-950/50 border border-red-700/70 p-4 text-sm text-red-200"
+          className="rounded-xl bg-red-950/50 border border-red-700/70 p-4 text-sm text-red-200 break-words"
         >
           {retryError}
         </div>
@@ -220,11 +328,29 @@ export function ProcessPage({
           className="rounded-2xl bg-red-950/50 border border-red-700/70 p-4 flex items-start gap-3 text-red-200"
         >
           <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-1 text-sm">
+          <div className="space-y-1 text-sm min-w-0">
             <p className="font-semibold text-red-100">
               {project.status === 'blocked' ? 'Pipeline Blocked' : 'Pipeline Error'}
             </p>
-            <p className="text-red-200/90">{project.errorMessage}</p>
+            <p className="text-red-200/90 break-words">{project.errorMessage}</p>
+          </div>
+        </div>
+      )}
+
+      {conflictSegments.length > 0 && (
+        <div
+          role="status"
+          className="rounded-2xl bg-amber-950/40 border border-amber-700/60 p-4 flex items-start gap-3 text-amber-200"
+        >
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-1 text-xs md:text-sm min-w-0">
+            <p className="font-semibold text-amber-100">
+              Synchronization Notice ({conflictSegments.length} segment
+              {conflictSegments.length > 1 ? 's' : ''})
+            </p>
+            <p className="text-amber-200/90 leading-relaxed">
+              Spoken Myanmar narration exceeded the original scene window and was placed sequentially without overlapping other segments.
+            </p>
           </div>
         </div>
       )}
@@ -236,7 +362,7 @@ export function ProcessPage({
               No active project selected
             </h2>
             <p className="text-sm text-slate-400">
-              Upload a video in Studio or open an existing project to start or inspect processing.
+              Upload a video in Studio or open an existing project to inspect processing or preview the final MP4.
             </p>
           </div>
 
@@ -260,6 +386,118 @@ export function ProcessPage({
         </div>
       ) : (
         <div className="space-y-6">
+          {/* MANDATORY FINAL MP4 PREVIEW & DOWNLOAD (when completed and FFprobe validated) */}
+          {project.status === 'completed' && finalPreviewSrc && (
+            <section
+              aria-label="Final Rendered Video Preview"
+              className="rounded-2xl bg-[#0B1325] border border-cyan-500/40 overflow-hidden"
+            >
+              <div className="px-4 py-3.5 md:px-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-base md:text-lg font-semibold text-white">
+                    Final Rendered Recap (MP4)
+                  </h2>
+                  <p className="text-xs text-cyan-300">
+                    Synchronized Nara Mini v1 voiceover
+                    {project.settings.subtitlesEnabled
+                      ? ' + Myanmar Unicode subtitles'
+                      : ''}{' '}
+                    · Validated with FFprobe
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={downloadingMp4}
+                  onClick={handleDownloadFinalMp4}
+                  className="min-h-[46px] px-5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400"
+                >
+                  <Download className="w-4 h-4 text-cyan-200" aria-hidden="true" />
+                  <span>{downloadingMp4 ? 'Preparing Download...' : 'Download MP4'}</span>
+                </button>
+              </div>
+
+              {downloadError && (
+                <div
+                  role="alert"
+                  className="mx-4 mt-4 rounded-xl bg-red-950/50 border border-red-700/70 p-3.5 text-xs md:text-sm text-red-200 break-words"
+                >
+                  {downloadError}
+                </div>
+              )}
+
+              {previewError ? (
+                <div
+                  role="alert"
+                  className="m-4 rounded-xl bg-red-950/50 border border-red-700/70 p-4 text-sm text-red-200"
+                >
+                  {previewError}
+                </div>
+              ) : (
+                <div className="bg-black aspect-video max-h-[55dvh] w-full flex items-center justify-center">
+                  <video
+                    ref={finalVideoRef}
+                    src={finalPreviewSrc}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={() => {
+                      const video = finalVideoRef.current;
+                      if (
+                        video &&
+                        finalPlaybackTimeRef.current > 0 &&
+                        Math.abs(video.currentTime - finalPlaybackTimeRef.current) > 0.4
+                      ) {
+                        try {
+                          video.currentTime = finalPlaybackTimeRef.current;
+                        } catch {
+                          // ignore seek error on initial load
+                        }
+                      }
+                    }}
+                    onTimeUpdate={() => {
+                      if (finalVideoRef.current) {
+                        finalPlaybackTimeRef.current = finalVideoRef.current.currentTime;
+                        setFinalPlaybackSeconds(finalVideoRef.current.currentTime);
+                      }
+                    }}
+                    onError={() =>
+                      setPreviewError(
+                        'Unable to load final MP4 video preview in this browser. Try downloading the MP4 file directly.',
+                      )
+                    }
+                    className="w-full h-full object-contain bg-black"
+                  />
+                </div>
+              )}
+
+              <div className="px-4 py-3 md:px-5 bg-[#0B1325] border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 font-mono">
+                <span>
+                  {formatDuration(finalPlaybackSeconds)} /{' '}
+                  {project.finalVideoDurationSeconds
+                    ? formatDuration(project.finalVideoDurationSeconds)
+                    : '--:--'}
+                </span>
+                <div className="flex flex-wrap items-center gap-2 text-slate-400">
+                  {project.finalWidth && project.finalHeight && (
+                    <span>
+                      {project.finalWidth}×{project.finalHeight}
+                    </span>
+                  )}
+                  {project.finalFileSize ? (
+                    <span>· {formatFileSize(project.finalFileSize)}</span>
+                  ) : null}
+                  {project.finalVideoCodec && project.finalAudioCodec && (
+                    <span>
+                      · {project.finalVideoCodec.toUpperCase()} /{' '}
+                      {project.finalAudioCodec.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Active Project Summary */}
             <div className="lg:col-span-5 rounded-2xl bg-[#0B1325] border border-slate-800/90 p-5 space-y-4">
@@ -285,7 +523,7 @@ export function ProcessPage({
               <dl className="space-y-2.5 text-sm">
                 <div className="flex justify-between gap-4">
                   <dt className="text-slate-400">Status</dt>
-                  <dd className="font-medium text-cyan-300">
+                  <dd className="font-medium text-cyan-300 text-right">
                     {getStatusLabel(project.status)}
                   </dd>
                 </div>
@@ -311,7 +549,7 @@ export function ProcessPage({
                 </div>
               </dl>
 
-              <p className="text-xs text-slate-400 pt-1 leading-relaxed">
+              <p className="text-xs text-slate-400 pt-1 leading-relaxed break-words">
                 {project.statusNote}
               </p>
 
@@ -353,10 +591,15 @@ export function ProcessPage({
               )}
             </div>
 
-            {/* 7-Stage Pipeline Progress */}
+            {/* 12-Stage Pipeline Progress (Part 2 AI + Part 3 FFmpeg Render & Validation) */}
             <div className="lg:col-span-7 rounded-2xl bg-[#0B1325] border border-slate-800/90 divide-y divide-slate-800/70">
               {project.pipelineStages.map((stage, idx) => {
-                const hasMeasurableProgress =
+                const isPercentProgress =
+                  stage.id === 'encode_mp4' &&
+                  typeof stage.progressCurrent === 'number' &&
+                  stage.progressTotal === 100;
+                const hasSegmentProgress =
+                  stage.id !== 'encode_mp4' &&
                   typeof stage.progressCurrent === 'number' &&
                   typeof stage.progressTotal === 'number' &&
                   stage.progressTotal > 0;
@@ -366,9 +609,9 @@ export function ProcessPage({
                     key={stage.id}
                     className="p-4 md:p-5 flex items-start justify-between gap-4"
                   >
-                    <div className="flex items-start gap-3.5 min-w-0">
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
                       <StageIcon status={stage.status} />
-                      <div className="space-y-1 min-w-0">
+                      <div className="space-y-1.5 min-w-0 flex-1">
                         <p className="text-sm font-semibold text-white">
                           <span className="font-mono text-slate-400 mr-2">
                             {String(idx + 1).padStart(2, '0')}.
@@ -378,7 +621,17 @@ export function ProcessPage({
                         <p className="text-xs md:text-sm text-slate-400 break-words">
                           {stage.detail}
                         </p>
-                        {hasMeasurableProgress && (
+                        {isPercentProgress && stage.status === 'in_progress' && (
+                          <div className="space-y-1 pt-0.5 max-w-xs">
+                            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-cyan-400 transition-all duration-200"
+                                style={{width: `${stage.progressCurrent}%`}}
+                              />
+                            </div>
+                          </div>
+                        )}
+                        {hasSegmentProgress && (
                           <p className="text-xs font-mono text-cyan-300">
                             {stage.progressCurrent} / {stage.progressTotal} segments
                           </p>
@@ -481,3 +734,4 @@ export function ProcessPage({
     </div>
   );
 }
+

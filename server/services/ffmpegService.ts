@@ -1,7 +1,13 @@
-import {execFile} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import {promisify} from 'node:util';
-import type {RecapSegment} from '../types.ts';
+import type {
+  RecapSegment,
+  SubtitleColor,
+  SubtitleFontSize,
+} from '../types.ts';
+import {getFfmpegSubtitleStyle} from './subtitleService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -10,6 +16,25 @@ export interface FfmpegStatus {
   ffprobeAvailable: boolean;
   version: string;
   costNote: string;
+}
+
+export interface VideoMediaInfo {
+  durationSeconds: number;
+  width: number;
+  height: number;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  hasAudio: boolean;
+  pixFmt: string | null;
+}
+
+export interface ValidatedMp4Info {
+  durationSeconds: number;
+  fileSize: number;
+  width: number;
+  height: number;
+  videoCodec: string;
+  audioCodec: string;
 }
 
 export async function getFfmpegStatus(): Promise<FfmpegStatus> {
@@ -67,6 +92,55 @@ export async function probeMediaDuration(filePath: string): Promise<number> {
 
 export async function probeVideoDuration(filePath: string): Promise<number> {
   return probeMediaDuration(filePath);
+}
+
+export async function probeVideoMediaInfo(filePath: string): Promise<VideoMediaInfo> {
+  const {stdout} = await execFileAsync(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ],
+    {timeout: 10000},
+  );
+
+  const parsed = JSON.parse(stdout) as {
+    format?: {duration?: string};
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      pix_fmt?: string;
+      duration?: string;
+    }>;
+  };
+
+  const streams = parsed.streams ?? [];
+  const videoStream = streams.find((s) => s.codec_type === 'video');
+  const audioStream = streams.find((s) => s.codec_type === 'audio');
+
+  const durationRaw =
+    Number.parseFloat(parsed.format?.duration ?? '') ||
+    Number.parseFloat(videoStream?.duration ?? '') ||
+    0;
+
+  return {
+    durationSeconds: Number.isFinite(durationRaw) && durationRaw > 0
+      ? Math.round(durationRaw * 100) / 100
+      : 0,
+    width: Number(videoStream?.width ?? 0),
+    height: Number(videoStream?.height ?? 0),
+    videoCodec: videoStream?.codec_name ?? null,
+    audioCodec: audioStream?.codec_name ?? null,
+    hasAudio: Boolean(audioStream),
+    pixFmt: videoStream?.pix_fmt ?? null,
+  };
 }
 
 export async function hasAudioStream(videoPath: string): Promise<boolean> {
@@ -130,8 +204,7 @@ export async function extractAudioForTranscription(
 
 /**
  * Places each synthesized segment WAV at its exact non-overlapping timelineStartSeconds
- * using FFmpeg adelay + amix so the user can preview the full synchronized voiceover
- * track in Part 2 before Part 3 final video mixing.
+ * using FFmpeg adelay + amix so the combined voiceover aligns cleanly with the source timeline.
  */
 export async function assembleVoiceoverTimelineWav(
   segments: RecapSegment[],
@@ -180,11 +253,375 @@ export async function assembleVoiceoverTimelineWav(
   return fs.existsSync(outputWavPath) ? outputWavPath : null;
 }
 
-export async function renderRecapVideo(_params: {
+function escapeFfmpegFilterPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+    .replace(/,/g, '\\,')
+    .replace(/;/g, '\\;');
+}
+
+function buildAudioDuckingFilter(segments: RecapSegment[]): string {
+  const activeIntervals = segments
+    .filter((seg) => seg.audioDurationSeconds > 0 && seg.timelineEndSeconds > seg.timelineStartSeconds)
+    .map((seg) => {
+      const start = Math.max(0, seg.timelineStartSeconds - 0.12).toFixed(2);
+      const end = (seg.timelineEndSeconds + 0.12).toFixed(2);
+      return `between(t,${start},${end})`;
+    });
+
+  if (activeIntervals.length === 0) {
+    return 'volume=0.25';
+  }
+  const condition = activeIntervals.join('+');
+  return `volume='if(gt(${condition},0),0.06,0.35)':eval=frame`;
+}
+
+export async function validateFinalMp4(
+  filePath: string,
+  expectedMinDurationSeconds: number,
+): Promise<ValidatedMp4Info> {
+  if (!fs.existsSync(filePath)) {
+    throw new Error('Rendered MP4 output file does not exist on disk.');
+  }
+
+  try {
+    fs.accessSync(filePath, fs.constants.R_OK);
+  } catch {
+    throw new Error('Rendered MP4 output file is not readable.');
+  }
+
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) {
+    throw new Error('Rendered MP4 output file is empty (0 bytes).');
+  }
+
+  const info = await probeVideoMediaInfo(filePath);
+  if (!info.videoCodec || info.width <= 0 || info.height <= 0) {
+    throw new Error('Rendered MP4 is missing a valid video stream or resolution.');
+  }
+
+  const supportedVideoCodecs = new Set(['h264', 'hevc', 'mpeg4']);
+  if (!supportedVideoCodecs.has(info.videoCodec.toLowerCase())) {
+    throw new Error(`Rendered MP4 has unsupported video codec: ${info.videoCodec}`);
+  }
+
+  if (!info.hasAudio || !info.audioCodec) {
+    throw new Error('Rendered MP4 is missing an audio stream.');
+  }
+
+  if (info.audioCodec.toLowerCase() !== 'aac') {
+    throw new Error(`Rendered MP4 has unsupported audio codec: ${info.audioCodec}`);
+  }
+
+  if (info.durationSeconds <= 0.3) {
+    throw new Error('Rendered MP4 has an invalid or near-zero duration.');
+  }
+
+  if (
+    expectedMinDurationSeconds > 2 &&
+    info.durationSeconds < expectedMinDurationSeconds * 0.85
+  ) {
+    throw new Error(
+      `Rendered MP4 duration (${info.durationSeconds.toFixed(2)}s) is shorter than expected timeline (${expectedMinDurationSeconds.toFixed(2)}s).`,
+    );
+  }
+
+  // Verify the file opens and decodes cleanly with FFmpeg
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      ['-v', 'error', '-i', filePath, '-t', '1', '-f', 'null', '-'],
+      {timeout: 15000},
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'decode check failed';
+    throw new Error(`Rendered MP4 failed playability decode check: ${detail}`);
+  }
+
+  return {
+    durationSeconds: info.durationSeconds,
+    fileSize: stat.size,
+    width: info.width,
+    height: info.height,
+    videoCodec: info.videoCodec,
+    audioCodec: info.audioCodec,
+  };
+}
+
+export interface RenderProgressInfo {
+  elapsedSeconds: number;
+  targetSeconds: number;
+  percent: number;
+}
+
+export async function renderRecapVideo(params: {
   inputVideoPath: string;
   voiceoverAudioPath: string;
-  subtitleSrtPath?: string;
+  segments: RecapSegment[];
+  subtitleSrtPath?: string | null;
+  subtitlesEnabled: boolean;
+  subtitleFontSize: SubtitleFontSize;
+  subtitleColor: SubtitleColor;
   outputPath: string;
-}): Promise<string> {
-  throw new Error('Final MP4 video rendering will be implemented in Part 3.');
+  onStageProgress?: (
+    stage: 'prepare_video' | 'sync_voiceover' | 'render_subtitles' | 'encode_mp4' | 'validate_mp4',
+    detail: string,
+    progressCurrent?: number,
+    progressTotal?: number,
+  ) => void;
+}): Promise<ValidatedMp4Info> {
+  if (!fs.existsSync(params.inputVideoPath)) {
+    throw new Error('Original uploaded video file could not be found.');
+  }
+  if (!fs.existsSync(params.voiceoverAudioPath)) {
+    throw new Error('Synchronized Nara Mini v1 voiceover WAV file is missing.');
+  }
+
+  // Stage 8: Preparing video
+  params.onStageProgress?.(
+    'prepare_video',
+    'Inspecting original video streams, aspect ratio, and free storage...',
+  );
+
+  const inputStat = fs.statSync(params.inputVideoPath);
+  try {
+    const fsStat = fs.statfsSync(path.dirname(params.outputPath));
+    const freeBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
+    const minRequiredBytes = Math.max(120 * 1024 * 1024, inputStat.size * 2);
+    if (freeBytes < minRequiredBytes) {
+      throw new Error(
+        `Insufficient disk space to render final MP4 (${Math.round(freeBytes / (1024 * 1024))} MB free).`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Insufficient disk space')) {
+      throw err;
+    }
+  }
+
+  const videoInfo = await probeVideoMediaInfo(params.inputVideoPath);
+  if (!videoInfo.videoCodec || videoInfo.width <= 0 || videoInfo.height <= 0 || videoInfo.durationSeconds <= 0) {
+    throw new Error('Original video file does not contain a readable video stream.');
+  }
+
+  const voiceoverDuration = await probeMediaDuration(params.voiceoverAudioPath);
+  if (voiceoverDuration <= 0) {
+    throw new Error('Voiceover WAV file has zero or unreadable duration.');
+  }
+
+  const targetDuration = Math.max(videoInfo.durationSeconds, voiceoverDuration);
+  const padVideoSeconds = Math.max(0, voiceoverDuration - videoInfo.durationSeconds);
+
+  // Stage 9: Synchronizing voiceover
+  params.onStageProgress?.(
+    'sync_voiceover',
+    `Aligning ${params.segments.length} Nara Mini v1 segments onto ${targetDuration.toFixed(1)}s timeline...`,
+  );
+
+  // Stage 10: Rendering subtitles
+  const willBurnSubtitles = Boolean(
+    params.subtitlesEnabled &&
+      params.subtitleSrtPath &&
+      fs.existsSync(params.subtitleSrtPath) &&
+      fs.statSync(params.subtitleSrtPath).size > 0,
+  );
+
+  if (params.subtitlesEnabled && (!params.subtitleSrtPath || !fs.existsSync(params.subtitleSrtPath))) {
+    throw new Error('Subtitles are enabled, but the Myanmar SRT file is missing.');
+  }
+
+  params.onStageProgress?.(
+    'render_subtitles',
+    willBurnSubtitles
+      ? 'Configured Noto Sans Myanmar Unicode subtitles on video timeline.'
+      : 'Subtitles disabled in Studio settings; rendering clean video track.',
+  );
+
+  // Build deterministic FFmpeg filter_complex preserving aspect ratio & orientation
+  const videoFilterSteps: string[] = ['scale=trunc(iw/2)*2:trunc(ih/2)*2', 'setsar=1'];
+  if (padVideoSeconds > 0.08) {
+    videoFilterSteps.push(`tpad=stop_mode=clone:stop_duration=${padVideoSeconds.toFixed(3)}`);
+  }
+  if (willBurnSubtitles && params.subtitleSrtPath) {
+    const escapedPath = escapeFfmpegFilterPath(params.subtitleSrtPath);
+    const style = getFfmpegSubtitleStyle({
+      fontSize: params.subtitleFontSize,
+      color: params.subtitleColor,
+    });
+    videoFilterSteps.push(`subtitles=filename='${escapedPath}':charenc=UTF-8:force_style='${style}'`);
+  }
+  const videoChain = `[0:v]${videoFilterSteps.join(',')}[outv]`;
+
+  const voChain = `[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${targetDuration.toFixed(3)}[vo]`;
+  let audioChain: string;
+  if (videoInfo.hasAudio) {
+    const duckExpr = buildAudioDuckingFilter(params.segments);
+    const origPad =
+      padVideoSeconds > 0.08 ? `,apad=whole_dur=${targetDuration.toFixed(3)}` : '';
+    audioChain = `${voChain};[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,${duckExpr}${origPad}[orig];[orig][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]`;
+  } else {
+    audioChain = `${voChain};[vo]anull[outa]`;
+  }
+
+  const filterComplex = `${videoChain};${audioChain}`;
+  const tempOutputPath = `${params.outputPath}.tmp.mp4`;
+  fs.mkdirSync(path.dirname(params.outputPath), {recursive: true});
+  if (fs.existsSync(tempOutputPath)) {
+    try {
+      fs.unlinkSync(tempOutputPath);
+    } catch {
+      // ignore stale temp removal failure
+    }
+  }
+
+  // Stage 11: Encoding MP4 with real FFmpeg progress reporting
+  params.onStageProgress?.(
+    'encode_mp4',
+    `Encoding H.264 / AAC MP4 (${videoInfo.width}x${videoInfo.height})...`,
+    0,
+    100,
+  );
+
+  const ffmpegArgs = [
+    '-y',
+    '-i',
+    params.inputVideoPath,
+    '-i',
+    params.voiceoverAudioPath,
+    '-filter_complex',
+    filterComplex,
+    '-map',
+    '[outv]',
+    '-map',
+    '[outa]',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '20',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-movflags',
+    '+faststart',
+    '-t',
+    targetDuration.toFixed(3),
+    '-progress',
+    'pipe:1',
+    '-nostats',
+    tempOutputPath,
+  ];
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('ffmpeg', ffmpegArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderrTail = '';
+    let stdoutBuf = '';
+    let lastReportAt = 0;
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() ?? '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('out_time_us=') || trimmed.startsWith('out_time_ms=')) {
+          const val = Number.parseInt(trimmed.split('=')[1] ?? '0', 10);
+          if (Number.isFinite(val) && val > 0) {
+            const elapsedSec = val / 1_000_000;
+            const now = Date.now();
+            if (now - lastReportAt >= 650) {
+              lastReportAt = now;
+              const pct = Math.min(99, Math.max(1, Math.round((elapsedSec / targetDuration) * 100)));
+              params.onStageProgress?.(
+                'encode_mp4',
+                `Encoding MP4: ${Math.min(elapsedSec, targetDuration).toFixed(1)}s / ${targetDuration.toFixed(1)}s (${pct}%)`,
+                pct,
+                100,
+              );
+            }
+          }
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-3000);
+    });
+
+    child.on('error', (err) => {
+      reject(new Error(`Failed to launch FFmpeg: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (code !== 0) {
+        try {
+          if (fs.existsSync(tempOutputPath)) {
+            fs.unlinkSync(tempOutputPath);
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+        const relevantLines = stderrTail
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-4)
+          .join(' | ');
+        reject(
+          new Error(
+            relevantLines
+              ? `FFmpeg encoding failed (exit ${code}): ${relevantLines}`
+              : `FFmpeg encoding failed with exit code ${code}.`,
+          ),
+        );
+        return;
+      }
+      resolve();
+    });
+  });
+
+  params.onStageProgress?.(
+    'encode_mp4',
+    `Encoded MP4 (${targetDuration.toFixed(1)}s H.264 / AAC).`,
+    100,
+    100,
+  );
+
+  // Stage 12: Validating final video with FFprobe
+  params.onStageProgress?.(
+    'validate_mp4',
+    'Validating MP4 streams, resolution, codecs, and playability with FFprobe...',
+  );
+
+  try {
+    const validated = await validateFinalMp4(tempOutputPath, targetDuration);
+    fs.renameSync(tempOutputPath, params.outputPath);
+    return validated;
+  } catch (validationErr) {
+    try {
+      if (fs.existsSync(tempOutputPath)) {
+        fs.unlinkSync(tempOutputPath);
+      }
+    } catch {
+      // ignore cleanup failure
+    }
+    throw validationErr;
+  }
 }
+

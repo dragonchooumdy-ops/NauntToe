@@ -12,6 +12,41 @@ export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 export const PROJECTS_ARTIFACTS_DIR = path.join(DATA_DIR, 'projects');
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 
+export function createPart3PendingStages(): PipelineStageState[] {
+  return [
+    {
+      id: 'prepare_video',
+      label: 'Preparing video',
+      status: 'pending',
+      detail: 'Waiting to inspect source video resolution, orientation, and storage.',
+    },
+    {
+      id: 'sync_voiceover',
+      label: 'Synchronizing voiceover',
+      status: 'pending',
+      detail: 'Waiting to synchronize Nara Mini v1 voiceover with movie audio.',
+    },
+    {
+      id: 'render_subtitles',
+      label: 'Rendering subtitles',
+      status: 'pending',
+      detail: 'Waiting to prepare Myanmar Unicode subtitle track.',
+    },
+    {
+      id: 'encode_mp4',
+      label: 'Encoding MP4',
+      status: 'pending',
+      detail: 'Waiting to encode H.264 / AAC MP4 with FFmpeg.',
+    },
+    {
+      id: 'validate_mp4',
+      label: 'Validating final video',
+      status: 'pending',
+      detail: 'Waiting to validate streams, codecs, and duration with FFprobe.',
+    },
+  ];
+}
+
 export function createInitialPipelineStages(): PipelineStageState[] {
   return [
     {
@@ -56,6 +91,7 @@ export function createInitialPipelineStages(): PipelineStageState[] {
       status: 'pending',
       detail: 'Waiting for measured-timing Myanmar SRT subtitles.',
     },
+    ...createPart3PendingStages(),
   ];
 }
 
@@ -112,10 +148,28 @@ export function resolveSafeProjectArtifactPath(
 }
 
 function normalizeProject(raw: Partial<RecapProject>): RecapProject {
+  const existingStages = Array.isArray(raw.pipelineStages) ? raw.pipelineStages : [];
+  let normalizedStages: PipelineStageState[];
+  if (existingStages.length === 12) {
+    normalizedStages = existingStages;
+  } else if (existingStages.length === 7) {
+    normalizedStages = [...existingStages, ...createPart3PendingStages()];
+  } else {
+    normalizedStages = createInitialPipelineStages();
+  }
+
   return {
     ...(raw as RecapProject),
     errorMessage: raw.errorMessage ?? null,
     finalMp4Path: raw.finalMp4Path ?? null,
+    finalMp4Url: raw.finalMp4Url ?? null,
+    finalDownloadUrl: raw.finalDownloadUrl ?? null,
+    finalVideoDurationSeconds: raw.finalVideoDurationSeconds ?? null,
+    finalFileSize: raw.finalFileSize ?? null,
+    finalWidth: raw.finalWidth ?? null,
+    finalHeight: raw.finalHeight ?? null,
+    finalVideoCodec: raw.finalVideoCodec ?? null,
+    finalAudioCodec: raw.finalAudioCodec ?? null,
     extractedAudioPath: raw.extractedAudioPath ?? null,
     transcript: raw.transcript ?? null,
     storySummary: raw.storySummary ?? null,
@@ -124,10 +178,7 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     subtitleUrl: raw.subtitleUrl ?? null,
     combinedVoiceoverPath: raw.combinedVoiceoverPath ?? null,
     combinedVoiceoverUrl: raw.combinedVoiceoverUrl ?? null,
-    pipelineStages:
-      Array.isArray(raw.pipelineStages) && raw.pipelineStages.length === 7
-        ? raw.pipelineStages
-        : createInitialPipelineStages(),
+    pipelineStages: normalizedStages,
   };
 }
 
@@ -190,6 +241,14 @@ export function createProject(params: {
     statusNote: 'Video uploaded. Press Start Recap when ready.',
     errorMessage: null,
     finalMp4Path: null,
+    finalMp4Url: null,
+    finalDownloadUrl: null,
+    finalVideoDurationSeconds: null,
+    finalFileSize: null,
+    finalWidth: null,
+    finalHeight: null,
+    finalVideoCodec: null,
+    finalAudioCodec: null,
     extractedAudioPath: null,
     transcript: null,
     storySummary: null,
@@ -218,6 +277,14 @@ export function updateProject(
       | 'errorMessage'
       | 'durationSeconds'
       | 'finalMp4Path'
+      | 'finalMp4Url'
+      | 'finalDownloadUrl'
+      | 'finalVideoDurationSeconds'
+      | 'finalFileSize'
+      | 'finalWidth'
+      | 'finalHeight'
+      | 'finalVideoCodec'
+      | 'finalAudioCodec'
       | 'extractedAudioPath'
       | 'transcript'
       | 'storySummary'

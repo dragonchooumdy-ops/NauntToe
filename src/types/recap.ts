@@ -27,7 +27,12 @@ export type PipelineStageId =
   | 'understand_story'
   | 'generate_recap'
   | 'generate_voiceover'
-  | 'create_subtitles';
+  | 'create_subtitles'
+  | 'prepare_video'
+  | 'sync_voiceover'
+  | 'render_subtitles'
+  | 'encode_mp4'
+  | 'validate_mp4';
 
 export type PipelineStageStatus =
   | 'pending'
@@ -110,6 +115,14 @@ export interface RecapProject {
   statusNote: string;
   errorMessage: string | null;
   finalMp4Path: string | null;
+  finalMp4Url: string | null;
+  finalDownloadUrl: string | null;
+  finalVideoDurationSeconds: number | null;
+  finalFileSize: number | null;
+  finalWidth: number | null;
+  finalHeight: number | null;
+  finalVideoCodec: string | null;
+  finalAudioCodec: string | null;
   extractedAudioPath: string | null;
   transcript: ProjectTranscript | null;
   storySummary: string | null;

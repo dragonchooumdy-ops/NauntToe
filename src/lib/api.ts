@@ -112,6 +112,54 @@ export async function startProjectRecapApi(
   return parseJson<{project: RecapProject}>(res);
 }
 
+export async function renderProjectApi(
+  id: string,
+  settings?: StudioSettings,
+): Promise<{project: RecapProject}> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/render`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(settings ? {settings} : {}),
+  });
+  return parseJson<{project: RecapProject}>(res);
+}
+
+export async function verifyAndDownloadFinalMp4(
+  downloadUrl: string,
+  suggestedFilename: string,
+): Promise<void> {
+  const headRes = await fetch(downloadUrl, {method: 'HEAD'});
+  if (!headRes.ok) {
+    let errorMessage = `Download failed (HTTP ${headRes.status}).`;
+    try {
+      const errRes = await fetch(downloadUrl);
+      const text = await errRes.text();
+      const parsed = JSON.parse(text) as {error?: string};
+      if (parsed.error) {
+        errorMessage = parsed.error;
+      }
+    } catch {
+      // Keep HTTP status error message
+    }
+    throw new Error(errorMessage);
+  }
+
+  const contentType = headRes.headers.get('content-type') ?? '';
+  if (!contentType.toLowerCase().includes('video/mp4')) {
+    throw new Error(
+      `Unexpected download response type (${contentType || 'unknown'}). Expected video/mp4.`,
+    );
+  }
+
+  const link = document.createElement('a');
+  link.href = downloadUrl;
+  link.download = suggestedFilename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
 export async function deleteProjectApi(id: string): Promise<void> {
   const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
     method: 'DELETE',

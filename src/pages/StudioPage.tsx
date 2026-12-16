@@ -672,7 +672,7 @@ export function StudioPage({
 
             <p className="text-xs text-slate-400 leading-relaxed">
               {activeProject
-                ? 'Pressing Start Recap extracts audio, transcribes with AssemblyAI, generates a spoken Myanmar recap with Groq, synthesizes voiceover via Nara Mini v1, and creates timed SRT subtitles.'
+                ? 'Pressing Start Recap extracts audio, transcribes with AssemblyAI, creates a spoken Myanmar recap with Groq, synthesizes voiceover via Nara Mini v1, burns subtitles, and renders your final MP4.'
                 : 'Select and upload an MP4 or MOV video first to enable Start Recap.'}
             </p>
           </div>

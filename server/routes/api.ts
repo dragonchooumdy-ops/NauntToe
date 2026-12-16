@@ -8,6 +8,7 @@ import {getGroqServiceInfo, testGroqConnection} from '../services/groqRecapServi
 import {
   isProjectProcessing,
   runRecapPipelinePart2,
+  runRenderPipelinePart3Only,
 } from '../services/pipelineService.ts';
 import {ALLOWED_SUBTITLE_COLORS} from '../services/subtitleService.ts';
 import {
@@ -135,7 +136,7 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
 
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ok: true, app: 'NT Recap', phase: 'Part 1'});
+    res.json({ok: true, app: 'NT Recap', phase: 'Part 3'});
   });
 
   // Projects
@@ -329,6 +330,121 @@ export function createApiRouter(): express.Router {
     res.json({project: updated});
   });
 
+  function buildSafeDispositionFilename(title: string, ext: 'mp4' | 'srt'): string {
+    const asciiBase = title
+      .normalize('NFKD')
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64);
+    const fallbackName = `${asciiBase || 'nt_recap'}.${ext}`;
+    const cleanUtf8 = title.replace(/[\r\n"/\\<>:*?|]/g, '_').trim().slice(0, 80) || 'nt_recap';
+    const encodedUtf8 = encodeURIComponent(`${cleanUtf8}.${ext}`);
+    return `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedUtf8}`;
+  }
+
+  function streamMp4File(
+    req: Request,
+    res: Response,
+    filePath: string,
+    options: {asAttachment: boolean; title: string},
+  ): void {
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({error: 'Rendered MP4 file was not found on server.'});
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      fs.accessSync(filePath, fs.constants.R_OK);
+      stat = fs.statSync(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to read MP4 file.';
+      res.status(500).json({error: `Final MP4 file cannot be read: ${msg}`});
+      return;
+    }
+
+    if (!stat.isFile() || stat.size <= 0) {
+      res.status(500).json({error: 'Final MP4 file is empty or invalid on server.'});
+      return;
+    }
+
+    const total = stat.size;
+    const range = req.headers.range;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'no-store');
+    if (options.asAttachment) {
+      res.setHeader(
+        'Content-Disposition',
+        buildSafeDispositionFilename(options.title, 'mp4'),
+      );
+    }
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', total);
+      res.status(200).end();
+      return;
+    }
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = Number.parseInt(parts[0] ?? '0', 10);
+      const end = parts[1] ? Number.parseInt(parts[1], 10) : total - 1;
+
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(end) ||
+        start < 0 ||
+        end >= total ||
+        start > end
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+
+      const chunkSize = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', chunkSize);
+
+      const stream = fs.createReadStream(filePath, {start, end});
+      stream.on('error', (err) => {
+        console.error('MP4 range stream error:', err);
+        if (!res.headersSent) {
+          res.status(500).json({error: `Failed to stream MP4: ${err.message}`});
+        } else {
+          res.destroy(err);
+        }
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', total);
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', (err) => {
+      console.error('MP4 download stream error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({error: `Failed to stream MP4: ${err.message}`});
+      } else {
+        res.destroy(err);
+      }
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.pipe(res);
+  }
+
   router.post('/projects/:id/start', (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = getProjectById(id);
@@ -350,7 +466,7 @@ export function createApiRouter(): express.Router {
     const updated = updateProject(id, {
       settings: nextSettings,
       status: 'queued',
-      statusNote: 'Starting Part 2 pipeline...',
+      statusNote: 'Starting full recap & MP4 render pipeline...',
       errorMessage: null,
     });
 
@@ -358,6 +474,89 @@ export function createApiRouter(): express.Router {
 
     res.json({
       project: updated,
+    });
+  });
+
+  router.post('/projects/:id/render', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = getProjectById(id);
+    if (!existing) {
+      res.status(404).json({error: 'Project not found.'});
+      return;
+    }
+
+    if (isProjectProcessing(id)) {
+      res.json({project: existing});
+      return;
+    }
+
+    const voiceoverPath = resolveSafeProjectArtifactPath(
+      id,
+      existing.combinedVoiceoverPath,
+    );
+    if (!voiceoverPath || !fs.existsSync(voiceoverPath)) {
+      res.status(400).json({
+        error: 'Voiceover audio is not ready yet. Run Start Recap first.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {settings?: Partial<StudioSettings>};
+    const nextSettings = body.settings
+      ? sanitizeSettings({...existing.settings, ...body.settings}, existing.settings.voiceId)
+      : existing.settings;
+
+    const updated = updateProject(id, {
+      settings: nextSettings,
+      status: 'rendering',
+      statusNote: 'Preparing final MP4 render...',
+      errorMessage: null,
+    });
+
+    void runRenderPipelinePart3Only(id);
+
+    res.json({project: updated});
+  });
+
+  router.get('/projects/:id/final-video', (req: Request, res: Response) => {
+    const project = getProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({error: 'Project not found.'});
+      return;
+    }
+    if (!project.finalMp4Path) {
+      res.status(404).json({error: 'Final MP4 has not been rendered for this project yet.'});
+      return;
+    }
+    const safePath = resolveSafeProjectArtifactPath(project.id, project.finalMp4Path);
+    if (!safePath) {
+      res.status(403).json({error: 'Invalid final video path.'});
+      return;
+    }
+    streamMp4File(req, res, safePath, {
+      asAttachment: req.query.download === '1',
+      title: `${project.title}_nt_recap`,
+    });
+  });
+
+  router.get('/projects/:id/download', (req: Request, res: Response) => {
+    const project = getProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({error: 'Project not found.'});
+      return;
+    }
+    if (!project.finalMp4Path) {
+      res.status(404).json({error: 'Final MP4 has not been rendered for this project yet.'});
+      return;
+    }
+    const safePath = resolveSafeProjectArtifactPath(project.id, project.finalMp4Path);
+    if (!safePath) {
+      res.status(403).json({error: 'Invalid final video path.'});
+      return;
+    }
+    streamMp4File(req, res, safePath, {
+      asAttachment: true,
+      title: `${project.title}_nt_recap`,
     });
   });
 
@@ -414,7 +613,7 @@ export function createApiRouter(): express.Router {
     if (req.query.download === '1') {
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${project.title.replace(/[^a-zA-Z0-9_-]/g, '_') || 'nt_recap'}.srt"`,
+        buildSafeDispositionFilename(project.title, 'srt'),
       );
     }
     res.sendFile(safePath);
@@ -510,6 +709,19 @@ export function createApiRouter(): express.Router {
       durationSeconds: result.durationSeconds,
       message: result.message,
     });
+  });
+
+  router.use((_req: Request, res: Response) => {
+    res.status(404).json({error: 'API endpoint not found.'});
+  });
+
+  router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled API route error:', err);
+    if (res.headersSent) {
+      return;
+    }
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    res.status(500).json({error: message});
   });
 
   return router;
