@@ -16,10 +16,14 @@ import {
 } from 'lucide-react';
 import {updateProjectApi, uploadVideoProject} from '../lib/api';
 import {
-  SUBTITLE_PREVIEW_PX,
   formatDuration,
   formatFileSize,
 } from '../lib/format';
+import {
+  computeRenderedVideoRect,
+  computeSubtitleMetrics,
+  wrapMyanmarSubtitleLinesShared,
+} from '../../shared/subtitleLayout';
 import type {
   NaraVoiceOption,
   RecapProject,
@@ -70,6 +74,7 @@ export function StudioPage({
 }: StudioPageProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const previewBoxRef = useRef<HTMLDivElement | null>(null);
   const preservedTimeRef = useRef<number>(0);
   const settingsSyncTimerRef = useRef<number | null>(null);
 
@@ -79,6 +84,14 @@ export function StudioPage({
     fileSize: number;
     durationSeconds: number;
   } | null>(null);
+  const [videoIntrinsicSize, setVideoIntrinsicSize] = useState<{
+    width: number;
+    height: number;
+  }>({width: 720, height: 1280});
+  const [previewBoxSize, setPreviewBoxSize] = useState<{
+    width: number;
+    height: number;
+  }>({width: 240, height: 427});
 
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -110,6 +123,28 @@ export function StudioPage({
       preservedTimeRef.current = 0;
     }
   }, [activeProject?.id]);
+
+  // Measure the 9:16 preview box dynamically so video-relative subtitle sizing matches rendered MP4 1:1
+  useEffect(() => {
+    const el = previewBoxRef.current;
+    if (!el) {
+      return;
+    }
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setPreviewBoxSize({width: rect.width, height: rect.height});
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateSize);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, [localBlobUrl, activeProject?.id]);
 
   // Preserve playback position cleanly across any settings re-render
   useEffect(() => {
@@ -235,6 +270,7 @@ export function StudioPage({
     setUploadProgress(null);
     preservedTimeRef.current = 0;
     setPlaybackTime(0);
+    setVideoIntrinsicSize({width: 720, height: 1280});
     if (localBlobUrl) {
       URL.revokeObjectURL(localBlobUrl);
     }
@@ -248,6 +284,12 @@ export function StudioPage({
     const video = videoRef.current;
     if (!video) {
       return;
+    }
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      setVideoIntrinsicSize({
+        width: video.videoWidth,
+        height: video.videoHeight,
+      });
     }
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     if (duration > 0) {
@@ -286,6 +328,26 @@ export function StudioPage({
       : activeProject?.durationSeconds ?? 0;
 
   const hasVideo = Boolean(activeVideoSrc);
+
+  const renderedVideoRect = computeRenderedVideoRect(
+    previewBoxSize.width,
+    previewBoxSize.height,
+    videoIntrinsicSize.width,
+    videoIntrinsicSize.height,
+  );
+  const subtitleMetrics = computeSubtitleMetrics(
+    renderedVideoRect.width,
+    renderedVideoRect.height,
+    settings.subtitleFontSize,
+  );
+  const sampleSubtitleRaw =
+    activeProject?.segments?.[0]?.burmeseText?.trim() ||
+    'မြန်မာစာတန်းထိုး နမူနာ ဖြစ်ပါတယ်။ ဗီဒီယိုဘောင်အတွင်း အတိအကျ ပြသပေးနေပါတယ်။';
+  const wrappedPreviewSubtitle = wrapMyanmarSubtitleLinesShared(
+    sampleSubtitleRaw,
+    subtitleMetrics.maxGraphemesPerLine,
+    4,
+  );
 
   return (
     <div className="space-y-6">
@@ -355,43 +417,72 @@ export function StudioPage({
         >
           {hasVideo && activeVideoSrc ? (
             <div className="rounded-2xl bg-[#0B1325] border border-slate-800/90 overflow-hidden">
-              {/* Video Player Frame */}
-              <div className="relative bg-black aspect-video max-h-[30dvh] sm:max-h-[40dvh] lg:max-h-none w-full flex items-center justify-center">
-                <video
-                  ref={videoRef}
-                  src={activeVideoSrc}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  onLoadedMetadata={handleLoadedMetadata}
-                  onTimeUpdate={() => {
-                    if (videoRef.current) {
-                      preservedTimeRef.current = videoRef.current.currentTime;
-                      setPlaybackTime(videoRef.current.currentTime);
+              {/* True 9:16 Portrait Preview Frame — No black sidebars, exact full-frame fill for 9:16, object-contain otherwise */}
+              <div className="w-full py-2 px-2 flex justify-center bg-[#0B1325]">
+                <div
+                  ref={previewBoxRef}
+                  className="relative mx-auto w-[min(100%,calc(44dvh*9/16))] lg:w-[min(100%,calc(56dvh*9/16),320px)] aspect-[9/16] overflow-hidden rounded-xl"
+                >
+                  <video
+                    ref={videoRef}
+                    src={activeVideoSrc}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={handleLoadedMetadata}
+                    onTimeUpdate={() => {
+                      if (videoRef.current) {
+                        preservedTimeRef.current = videoRef.current.currentTime;
+                        setPlaybackTime(videoRef.current.currentTime);
+                      }
+                    }}
+                    onError={() =>
+                      setUploadError(
+                        'This browser could not decode the selected video codec. Try a standard H.264 MP4 file.',
+                      )
                     }
-                  }}
-                  onError={() =>
-                    setUploadError(
-                      'This browser could not decode the selected video codec. Try a standard H.264 MP4 file.',
-                    )
-                  }
-                  className="w-full h-full object-contain bg-black"
-                />
+                    className="w-full h-full object-contain block"
+                  />
 
-                {/* Non-blocking live subtitle style preview overlay */}
-                {settings.subtitlesEnabled && (
-                  <div className="pointer-events-none absolute inset-x-3 bottom-11 flex justify-center">
-                    <span
+                  {/* Video-frame-locked subtitle overlay using exact normalized coordinates & transparent outline */}
+                  {settings.subtitlesEnabled && (
+                    <div
                       style={{
-                        color: settings.subtitleColor,
-                        fontSize: `${SUBTITLE_PREVIEW_PX[settings.subtitleFontSize]}px`,
+                        left: `${renderedVideoRect.left}px`,
+                        top: `${renderedVideoRect.top}px`,
+                        width: `${renderedVideoRect.width}px`,
+                        height: `${renderedVideoRect.height}px`,
                       }}
-                      className="px-2.5 py-1 rounded bg-black/70 font-medium text-center leading-snug shadow-sm"
+                      className="pointer-events-none absolute overflow-hidden"
                     >
-                      မြန်မာစာတန်းထိုး နမူနာ (Subtitle Preview)
-                    </span>
-                  </div>
-                )}
+                      <div
+                        style={{
+                          left: `${subtitleMetrics.marginXNorm * 100}%`,
+                          right: `${subtitleMetrics.marginXNorm * 100}%`,
+                          bottom: `${subtitleMetrics.marginBottomNorm * 100}%`,
+                          maxHeight: '80%',
+                        }}
+                        className="absolute flex justify-center overflow-hidden"
+                      >
+                        <span
+                          style={{
+                            color: settings.subtitleColor,
+                            fontFamily: "'Noto Sans Myanmar', sans-serif",
+                            fontSize: `${subtitleMetrics.fontSizePx}px`,
+                            lineHeight: subtitleMetrics.lineHeight,
+                            backgroundColor: 'transparent',
+                            paintOrder: 'stroke fill',
+                            WebkitTextStroke: `${(subtitleMetrics.outlinePx * 1.9).toFixed(2)}px #000000`,
+                            textShadow: `0 ${subtitleMetrics.shadowPx.toFixed(1)}px ${(subtitleMetrics.shadowPx * 2).toFixed(1)}px rgba(0, 0, 0, 0.75)`,
+                          }}
+                          className="max-w-full font-semibold text-center whitespace-pre-line break-words select-none"
+                        >
+                          {wrappedPreviewSubtitle}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* File Metadata Strip */}
@@ -404,6 +495,10 @@ export function StudioPage({
                 </div>
 
                 <div className="flex items-center gap-2 text-xs text-slate-300 font-mono shrink-0">
+                  <span>
+                    {videoIntrinsicSize.width}×{videoIntrinsicSize.height}
+                  </span>
+                  <span aria-hidden="true">·</span>
                   <span>{formatFileSize(displaySize)}</span>
                   <span aria-hidden="true">·</span>
                   <span>

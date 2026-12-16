@@ -434,40 +434,42 @@ export function ProcessPage({
                   {previewError}
                 </div>
               ) : (
-                <div className="bg-black aspect-video max-h-[55dvh] w-full flex items-center justify-center">
-                  <video
-                    ref={finalVideoRef}
-                    src={finalPreviewSrc}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    onLoadedMetadata={() => {
-                      const video = finalVideoRef.current;
-                      if (
-                        video &&
-                        finalPlaybackTimeRef.current > 0 &&
-                        Math.abs(video.currentTime - finalPlaybackTimeRef.current) > 0.4
-                      ) {
-                        try {
-                          video.currentTime = finalPlaybackTimeRef.current;
-                        } catch {
-                          // ignore seek error on initial load
+                <div className="w-full py-3 px-3 flex justify-center bg-[#0B1325]">
+                  <div className="relative mx-auto w-[min(100%,calc(52dvh*9/16))] lg:w-[min(100%,calc(58dvh*9/16),320px)] aspect-[9/16] overflow-hidden rounded-xl">
+                    <video
+                      ref={finalVideoRef}
+                      src={finalPreviewSrc}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      onLoadedMetadata={() => {
+                        const video = finalVideoRef.current;
+                        if (
+                          video &&
+                          finalPlaybackTimeRef.current > 0 &&
+                          Math.abs(video.currentTime - finalPlaybackTimeRef.current) > 0.4
+                        ) {
+                          try {
+                            video.currentTime = finalPlaybackTimeRef.current;
+                          } catch {
+                            // ignore seek error on initial load
+                          }
                         }
+                      }}
+                      onTimeUpdate={() => {
+                        if (finalVideoRef.current) {
+                          finalPlaybackTimeRef.current = finalVideoRef.current.currentTime;
+                          setFinalPlaybackSeconds(finalVideoRef.current.currentTime);
+                        }
+                      }}
+                      onError={() =>
+                        setPreviewError(
+                          'Unable to load final MP4 video preview in this browser. Try downloading the MP4 file directly.',
+                        )
                       }
-                    }}
-                    onTimeUpdate={() => {
-                      if (finalVideoRef.current) {
-                        finalPlaybackTimeRef.current = finalVideoRef.current.currentTime;
-                        setFinalPlaybackSeconds(finalVideoRef.current.currentTime);
-                      }
-                    }}
-                    onError={() =>
-                      setPreviewError(
-                        'Unable to load final MP4 video preview in this browser. Try downloading the MP4 file directly.',
-                      )
-                    }
-                    className="w-full h-full object-contain bg-black"
-                  />
+                      className="w-full h-full object-contain block"
+                    />
+                  </div>
                 </div>
               )}
 

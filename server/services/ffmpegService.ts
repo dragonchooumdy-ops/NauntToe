@@ -7,7 +7,7 @@ import type {
   SubtitleColor,
   SubtitleFontSize,
 } from '../types.ts';
-import {getFfmpegSubtitleStyle} from './subtitleService.ts';
+import {writeAssSubtitlesFile} from './subtitleService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -422,22 +422,38 @@ export async function renderRecapVideo(params: {
     `Aligning ${params.segments.length} Nara Mini v1 segments onto ${targetDuration.toFixed(1)}s timeline...`,
   );
 
-  // Stage 10: Rendering subtitles
+  // Stage 10: Rendering subtitles using video-relative ASS (BorderStyle=1, transparent bg, black outline)
   const willBurnSubtitles = Boolean(
     params.subtitlesEnabled &&
-      params.subtitleSrtPath &&
-      fs.existsSync(params.subtitleSrtPath) &&
-      fs.statSync(params.subtitleSrtPath).size > 0,
+      params.segments.some(
+        (seg) => seg.burmeseText.trim().length > 0 && seg.audioDurationSeconds > 0,
+      ),
   );
 
   if (params.subtitlesEnabled && (!params.subtitleSrtPath || !fs.existsSync(params.subtitleSrtPath))) {
     throw new Error('Subtitles are enabled, but the Myanmar SRT file is missing.');
   }
 
+  const renderWidth = Math.max(2, Math.floor(videoInfo.width / 2) * 2);
+  const renderHeight = Math.max(2, Math.floor(videoInfo.height / 2) * 2);
+
+  let assPath: string | null = null;
+  if (willBurnSubtitles) {
+    assPath = path.join(path.dirname(params.outputPath), 'subtitles.ass');
+    writeAssSubtitlesFile({
+      segments: params.segments,
+      outputAssPath: assPath,
+      videoWidth: renderWidth,
+      videoHeight: renderHeight,
+      fontSize: params.subtitleFontSize,
+      color: params.subtitleColor,
+    });
+  }
+
   params.onStageProgress?.(
     'render_subtitles',
     willBurnSubtitles
-      ? 'Configured Noto Sans Myanmar Unicode subtitles on video timeline.'
+      ? `Prepared Noto Sans Myanmar outline subtitles (${renderWidth}x${renderHeight} safe frame).`
       : 'Subtitles disabled in Studio settings; rendering clean video track.',
   );
 
@@ -446,13 +462,11 @@ export async function renderRecapVideo(params: {
   if (padVideoSeconds > 0.08) {
     videoFilterSteps.push(`tpad=stop_mode=clone:stop_duration=${padVideoSeconds.toFixed(3)}`);
   }
-  if (willBurnSubtitles && params.subtitleSrtPath) {
-    const escapedPath = escapeFfmpegFilterPath(params.subtitleSrtPath);
-    const style = getFfmpegSubtitleStyle({
-      fontSize: params.subtitleFontSize,
-      color: params.subtitleColor,
-    });
-    videoFilterSteps.push(`subtitles=filename='${escapedPath}':charenc=UTF-8:force_style='${style}'`);
+  if (willBurnSubtitles && assPath) {
+    const escapedAssPath = escapeFfmpegFilterPath(assPath);
+    videoFilterSteps.push(
+      `ass=filename='${escapedAssPath}':shaping=complex:original_size=${renderWidth}x${renderHeight}`,
+    );
   }
   const videoChain = `[0:v]${videoFilterSteps.join(',')}[outv]`;
 
