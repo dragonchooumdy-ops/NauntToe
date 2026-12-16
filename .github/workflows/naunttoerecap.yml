@@ -16,30 +16,45 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Download project source
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # 2. Setup Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Setup Java
+      # 3. Setup Java 21
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
+      # 4. Verify Java and Node
+      - name: Check Build Environment
+        run: |
+          node --version
+          npm --version
+          java -version
+
+      # 5. Install project dependencies
       - name: Install Project Dependencies
         run: npm install --legacy-peer-deps
 
+      # 6. Install Capacitor
       - name: Install Capacitor Packages
         run: |
           npm install @capacitor/core @capacitor/android @capacitor/cli --legacy-peer-deps
 
+      # 7. Configure Android project
       - name: Configure Capacitor
         run: |
-          if [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.js ]; then
+          if [ ! -f capacitor.config.ts ] && \
+             [ ! -f capacitor.config.json ] && \
+             [ ! -f capacitor.config.js ]; then
             npx cap init "NT Recap" "com.naunttoe.ntrecap" --web-dir dist
           fi
 
@@ -47,30 +62,48 @@ jobs:
             npx cap add android
           fi
 
+      # 8. Verify Capacitor
       - name: Verify Capacitor
         run: npx cap --version
 
+      # 9. Build React and Vite
       - name: Build Web Application
         run: npm run build
         env:
           VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
 
+      # 10. Sync Android
       - name: Sync Android Project
         run: npx cap sync android
 
+      # 11. Setup Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 12. Build APK
       - name: Build Android APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --stacktrace
 
+      # 13. Verify APK
+      - name: Verify APK File
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: APK file was not generated!"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+      # 14. Upload APK
       - name: Upload NT Recap APK
         uses: actions/upload-artifact@v4
         with:
-          name: NT-Recap-APK
+          name: NT-Recap-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
